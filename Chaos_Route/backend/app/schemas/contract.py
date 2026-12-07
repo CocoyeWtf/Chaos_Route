@@ -65,6 +65,9 @@ class ContractBase(BaseModel):
     # bloquant. / Usual site and sites it may be lent to (indicative).
     home_base_id: int | None = None
     loan_base_ids: str | None = None
+    # #122 — Semi standard dont le transporteur peut aussi rouler en semi
+    # courte (VDV à Gosselies) : proposé sur les tournées « semi courte ».
+    short_semi_available: bool | None = None
 
 
 class ContractCreate(ContractBase):
@@ -106,6 +109,9 @@ class ContractUpdate(BaseModel):
     carrier_id: int | None = None
     home_base_id: int | None = None
     loan_base_ids: str | None = None
+    # #122 — Semi standard dont le transporteur peut aussi rouler en semi
+    # courte (VDV à Gosselies) : proposé sur les tournées « semi courte ».
+    short_semi_available: bool | None = None
 
 
 class ContractRead(ContractBase):

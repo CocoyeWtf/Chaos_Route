@@ -56,6 +56,20 @@ REGION_SCOPED_ENTITIES = {"bases", "pdvs", "suppliers", "contracts"}
 
 # NB : déclarée AVANT la route dynamique /{entity_type} pour ne pas être
 # capturée par celle-ci / Declared BEFORE /{entity_type} so it isn't shadowed.
+
+def wms_driver_code(tour: Tour) -> str | None:
+    """Code chauffeur Infolog d'une tournée pour la macro WMS (#127).
+
+    Chauffeur base : son code figé au planning. Presté / mixte : le « Code
+    Infolog » du contrat (le moyen presté EST le chauffeur pour Infolog).
+    Une tournée en parc propre sans chauffeur reste sans code.
+    """
+    if tour.driver_code_infolog:
+        return tour.driver_code_infolog
+    if tour.contract_id and not tour.tractor_id and tour.contract is not None:
+        return tour.contract.vehicle_code or None
+    return None
+
 @router.get("/wms-infolog")
 async def export_wms_infolog(
     date: str = Query(..., description="Date de planification YYYY-MM-DD"),
@@ -96,7 +110,7 @@ async def export_wms_infolog(
     query = (
         select(Tour)
         .where(Tour.date == date, Tour.departure_time.isnot(None))
-        .options(selectinload(Tour.stops).selectinload(TourStop.pdv))
+        .options(selectinload(Tour.stops).selectinload(TourStop.pdv), selectinload(Tour.contract))
     )
     if base_id is not None:
         query = query.where(Tour.base_id == base_id)
@@ -163,9 +177,15 @@ async def export_wms_infolog(
             delivery_date_val = delivery_date_str
 
         dep_text = _hhmmss(tour.departure_time)
+        # #127 — Code chauffeur Infolog : celui du chauffeur base s'il y en a
+        # un, sinon le « Code Infolog » du contrat (presté / mixte : 08000115
+        # pour SITTAM 01). Il n'était figé qu'au choix d'un chauffeur base :
+        # toute tournée prestée sortait colonne C vide. / Driver code, else
+        # the contract's Infolog code.
+        driver_code = wms_driver_code(tour)
         # C vide = ligne que la macro ne sait pas encoder : on le signale au
         # trafic plutôt que de le laisser découvrir le plantage dans Infolog.
-        if not tour.driver_code_infolog:
+        if not driver_code:
             sans_chauffeur.append(tour.wms_tour_code or tour.code)
 
         # Inverser : le dernier PDV livré (sequence max) en premier /
@@ -182,7 +202,7 @@ async def export_wms_infolog(
                 pdv_code,                           # B
                 # None et non "" : une chaîne vide écrit une cellule texte vide,
                 # absente du fichier de référence.
-                tour.driver_code_infolog or None,   # C
+                driver_code or None,                # C
                 carrier_code,                       # D
                 delivery_date_val,                  # E
                 dep_text,                           # F

@@ -19,7 +19,7 @@ import { create } from '../../services/api'
 import api from '../../services/api'
 import type { VehicleType, TemperatureType, TemperatureClass, Volume, PDV, BaseLogistics, Tour, TourStop, DistanceEntry, Contract, PdvPickupSummary, Supplier } from '../../types'
 import type { PdvVolumeStatus } from '../map/PdvMarker'
-import { VEHICLE_TYPE_DEFAULTS, SELECTABLE_VEHICLE_TYPES, TEMPERATURE_TYPE_LABELS, suggestVehicleType, TEMPERATURE_COLORS } from '../../types'
+import { VEHICLE_TYPE_DEFAULTS, SELECTABLE_VEHICLE_TYPES, TEMPERATURE_TYPE_LABELS, suggestVehicleType, TEMPERATURE_COLORS, contractLabel } from '../../types'
 import { getRequiredTemperatureType, checkTemperatureCompatibility } from '../../utils/temperatureUtils'
 import { getApiErrorMessage } from '../../utils/apiError'
 
@@ -28,6 +28,16 @@ interface TourBuilderProps {
   selectedBaseId: number | null
   onDateChange: (date: string) => void
   onBaseChange: (baseId: number | null) => void
+}
+
+
+/* Lendemain d'une date ISO (YYYY-MM-DD), sans décalage de fuseau /
+   Next day of an ISO date, timezone-safe */
+function nextDay(iso: string): string {
+  const d = new Date(`${iso}T12:00:00`)
+  if (Number.isNaN(d.getTime())) return iso
+  d.setDate(d.getDate() + 1)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBaseChange }: TourBuilderProps) {
@@ -73,6 +83,11 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
   // Surprise tour: assigned to a carrier with no PDV yet (added later)
   const [surpriseContractId, setSurpriseContractId] = useState<number | null>(null)
   const [surpriseDepartureTime, setSurpriseDepartureTime] = useState('')
+  /* #129 — Date de livraison du tour surprise. Sans elle, le tour validé
+     n'apparaissait nulle part (postier, feuille de travail, suivi lisent la
+     date de livraison) — seulement dans l'historique. Vide = lendemain de la
+     répartition, comme les tournées classiques. / Surprise tour delivery date. */
+  const [surpriseDeliveryDate, setSurpriseDeliveryDate] = useState('')
   // Transfert PDV à PDV : PDV origine (chargement) et destination (dépose)
   const [transfertOriginPdvId, setTransfertOriginPdvId] = useState<number | null>(null)
   const [transfertDestPdvId, setTransfertDestPdvId] = useState<number | null>(null)
@@ -1109,6 +1124,7 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
         base_id: manualBaseId,
         contract_id: surpriseContractId,
         departure_time: surpriseDepartureTime,
+        delivery_date: surpriseDeliveryDate || nextDay(selectedDate),
         status: 'DRAFT',
         total_eqp: 0,
         total_km: 0,
@@ -1120,6 +1136,7 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
       })
       setSurpriseContractId(null)
       setSurpriseDepartureTime('')
+      setSurpriseDeliveryDate('')
       setMovementComment('')
       setManualBaseId(null)
       refetchVolumes()
@@ -1472,7 +1489,7 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
                   >
                     <option value="">-- Contrat --</option>
                     {[...contracts].sort((a, b) => `${a.code} ${a.transporter_name}`.localeCompare(`${b.code} ${b.transporter_name}`, 'fr', { numeric: true })).map((c) => (
-                      <option key={c.id} value={c.id}>{c.code} — {c.transporter_name}</option>
+                      <option key={c.id} value={c.id}>{contractLabel(c)}</option>
                     ))}
                   </select>
                 </div>
@@ -1651,9 +1668,19 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
               >
                 <option value="">-- Transporteur --</option>
                 {[...contracts].sort((a, b) => `${a.code} ${a.transporter_name}`.localeCompare(`${b.code} ${b.transporter_name}`, 'fr', { numeric: true })).map((c) => (
-                  <option key={c.id} value={c.id}>{c.code} — {c.transporter_name}</option>
+                  <option key={c.id} value={c.id}>{contractLabel(c)}</option>
                 ))}
               </select>
+            </div>
+            <div className="flex flex-col gap-1">
+              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>Date de livraison</label>
+              <input
+                type="date"
+                value={surpriseDeliveryDate || nextDay(selectedDate)}
+                onChange={(e) => setSurpriseDeliveryDate(e.target.value)}
+                className="rounded-lg border px-3 py-2 text-sm"
+                style={{ backgroundColor: 'var(--bg-primary)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+              />
             </div>
             <div className="flex flex-col gap-1">
               <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>Heure de départ</label>

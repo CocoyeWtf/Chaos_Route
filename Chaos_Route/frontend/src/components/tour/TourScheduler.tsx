@@ -8,7 +8,7 @@ import { useAuthStore } from '../../stores/useAuthStore'
 import { TourGantt, type GanttTour } from './TourGantt'
 import { TourPrintPlan } from './TourPrintPlan'
 import { formatDuration, parseTime, formatTime, formatDate, DEFAULT_DOCK_TIME, DEFAULT_UNLOAD_PER_EQP } from '../../utils/tourTimeUtils'
-import { driverWorksOn, stopTemperatures } from '../../types'
+import { driverWorksOn, stopTemperatures, contractLabel } from '../../types'
 import { ChangeBaseDialog } from './ChangeBaseDialog'
 import { PooledToursPanel } from './PooledToursPanel'
 import { VEHICLE_TYPE_DEFAULTS, TEMPERATURE_TYPE_LABELS, TEMPERATURE_COLORS, TOUR_TYPE_LABELS } from '../../types'
@@ -55,6 +55,16 @@ function FilterGroup({ label, children, className = '' }: { label: string; child
       {children}
     </div>
   )
+}
+
+/* #113 (solution A, validée par Gaetan le 27/11) — Mode déduit du moyen
+   choisi : contrat dont la remorque est au transporteur = Presté ; remorque
+   CMRO = Mixte ; « les deux selon la tournée » ou non renseigné = Presté par
+   défaut, modifiable en un clic. / Mode deduced from the chosen contract. */
+function modeForContract(c: Contract): AssignmentMode {
+  const supply = c.trailer_supply
+    ?? (c.provides_trailer == null ? null : c.provides_trailer ? 'CARRIER' : 'CMRO')
+  return supply === 'CMRO' ? 'mixte' : 'preste'
 }
 
 /* Dériver le mode d'affectation d'un tour / Derive assignment mode from tour */
@@ -121,6 +131,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
   // Unscheduling ("Retirer") restricted to transport via dedicated permission
   const canUnschedule = useAuthStore((s) => s.hasPermission('tour-unschedule', 'update'))
   const canDeleteTours = useAuthStore((s) => s.hasPermission('tour-planning', 'delete'))
+  const canUpdatePlanning = useAuthStore((s) => s.hasPermission('tour-planning', 'update'))
 
   const regionParams = selectedRegionId ? { region_id: selectedRegionId } : undefined
   const { data: bases } = useApi<BaseLogistics>('/bases', regionParams)
@@ -701,6 +712,41 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
       await loadData()
       setSelectedTourIds(new Set())
       if (echecs.length > 0) alert(`Non supprimées :\n${echecs.join('\n')}`)
+    } finally {
+      setBulkSaving(false)
+    }
+  }, [selectedTourIds, tours, loadData])
+
+  /* #125 — Envoyer au pot depuis l'ordonnancement les tournées cochées (oubli
+     de la case « envoyer au pot » à la construction). Seules les tournées pas
+     encore ordonnancées partent ; les autres sont nommées avec la raison. /
+     Send checked, not-yet-scheduled tours to the pool. */
+  const [poolRefreshKey, setPoolRefreshKey] = useState(0)
+  const sendSelectedToPool = useCallback(async () => {
+    const ids = [...selectedTourIds]
+    if (ids.length === 0) return
+    const codes = ids.map((id) => tours.find((x) => x.id === id)?.code ?? `#${id}`)
+    if (!window.confirm(
+      `Envoyer ${ids.length} tournée(s) au pot ?\n\n${codes.slice(0, 15).join(', ')}${codes.length > 15 ? ' …' : ''}\n\n`
+      + 'Elles gardent leurs PDV et leurs volumes, et quittent la journée jusqu’à ce que vous les ressortiez du pot avec une date.',
+    )) return
+    setBulkSaving(true)
+    try {
+      const { data } = await api.post<{ sent: string[]; refused: { tour_code: string; raison: string }[] }>(
+        '/tours/pooled/send', { tour_ids: ids },
+      )
+      await loadData()
+      setSelectedTourIds(new Set())
+      setPoolRefreshKey((k) => k + 1)
+      if (data.refused.length > 0) {
+        alert(
+          `${data.sent.length} tournée(s) envoyée(s) au pot.\n\nNon envoyées :\n`
+          + data.refused.map((r) => `${r.tour_code} — ${r.raison}`).join('\n'),
+        )
+      }
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      alert(`Envoi au pot impossible${detail ? ` : ${detail}` : ''}`)
     } finally {
       setBulkSaving(false)
     }
@@ -1705,6 +1751,17 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
               >
                 {bulkSaving ? '…' : 'Appliquer'}
               </button>
+              {canUpdatePlanning && (
+                <button
+                  className="px-2 py-2 text-xs rounded-lg font-semibold border disabled:opacity-40"
+                  style={{ borderColor: '#8b5cf6', color: '#8b5cf6', backgroundColor: 'rgba(139,92,246,0.08)' }}
+                  disabled={bulkSaving}
+                  onClick={sendSelectedToPool}
+                  title="Envoyer au pot les tournées cochées pas encore ordonnancées (#125)"
+                >
+                  Envoyer au pot
+                </button>
+              )}
               {canDeleteTours && (
                 <button
                   className="px-2 py-2 text-xs rounded-lg font-semibold border disabled:opacity-40"
@@ -1773,7 +1830,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
               dépend plus que de l'existence d'une tournée ce jour-là. /
               Moved out of the "has a scheduled tour" gate. */}
           {/* Pot des tournées construites à l'avance (#92) */}
-          <PooledToursPanel bases={bases} targetDate={selectedDate} onScheduled={loadData} />
+          <PooledToursPanel bases={bases} targetDate={selectedDate} onScheduled={loadData} refreshKey={poolRefreshKey} />
           {/* Corriger la base de départ de tournées déjà construites (#87) */}
           {tours.length > 0 && (
             <button
@@ -2415,7 +2472,53 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
                             )
                           })()}
 
-                          {/* Toggle mode : Presté / Propre / Mixte */}
+                          {/* #113 — Liste unique « Chauffeur » : prestés, traction
+                              (remorque CMRO) et chauffeurs base. Le mode Presté /
+                              Propre / Mixte s'en déduit ; le sélecteur à côté reste
+                              là pour le corriger (contrats « les deux »). */}
+                          <select
+                            value={input.mode === 'propre'
+                              ? (input.driverName ? `d:${input.driverName}` : '')
+                              : (input.contractId ? `c:${input.contractId}` : '')}
+                            onChange={(e) => {
+                              const v = e.target.value
+                              if (!v) return
+                              if (v.startsWith('c:')) {
+                                const c = allContracts.find((x) => x.id === Number(v.slice(2)))
+                                if (!c) return
+                                const m = modeForContract(c)
+                                if (m !== input.mode) updateInput(tour.id, 'mode', m)
+                                updateInput(tour.id, 'contractId', c.id)
+                              } else {
+                                if (input.mode !== 'propre') updateInput(tour.id, 'mode', 'propre')
+                                updateInput(tour.id, 'driverName', v.slice(2))
+                              }
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            className="rounded border px-1.5 py-1 text-[11px] min-w-0 font-semibold"
+                            style={{ backgroundColor: 'var(--bg-primary)', borderColor: 'var(--color-primary)', color: 'var(--text-primary)', maxWidth: '170px' }}
+                            title="Choisir le chauffeur : le mode Presté / Propre / Mixte se règle tout seul"
+                          >
+                            <option value="">Chauffeur…</option>
+                            <optgroup label="Prestés (tracteur + remorque)">
+                              {allContracts.filter((c) => c.provides_tractor !== false && modeForContract(c) === 'preste')
+                                .sort((a, b) => contractLabel(a).localeCompare(contractLabel(b), 'fr', { numeric: true }))
+                                .map((c) => <option key={c.id} value={`c:${c.id}`}>{contractLabel(c)}</option>)}
+                            </optgroup>
+                            <optgroup label="Traction — remorque CMRO (mixte)">
+                              {allContracts.filter((c) => c.provides_tractor !== false && modeForContract(c) === 'mixte')
+                                .sort((a, b) => contractLabel(a).localeCompare(contractLabel(b), 'fr', { numeric: true }))
+                                .map((c) => <option key={c.id} value={`c:${c.id}`}>{contractLabel(c)}</option>)}
+                            </optgroup>
+                            <optgroup label="Chauffeurs base (propre)">
+                              {driversForDay(input.deliveryDate || selectedDate).map(({ driver: d, signaler }) => {
+                                const n = `${d.last_name} ${d.first_name}`
+                                return <option key={d.id} value={`d:${n}`}>{n}{signaler ? ' (repos)' : ''}</option>
+                              })}
+                            </optgroup>
+                          </select>
+
+                          {/* Toggle mode : Presté / Propre / Mixte (déduit, modifiable) */}
                           <div className="flex rounded border overflow-hidden text-[10px] shrink-0" style={{ borderColor: 'var(--border-color)' }}>
                             {(['preste', 'propre', 'mixte'] as AssignmentMode[]).map((m) => (
                               <button
@@ -2470,10 +2573,9 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
                                   à atteindre le contrat voulu. /
                                   Alphabetical order makes type-ahead usable. */}
                               {[...contracts]
-                                .sort((a, b) => `${a.code} ${a.transporter_name}`
-                                  .localeCompare(`${b.code} ${b.transporter_name}`, 'fr', { numeric: true }))
+                                .sort((a, b) => contractLabel(a).localeCompare(contractLabel(b), 'fr', { numeric: true }))
                                 .map((c) => (
-                                  <option key={c.id} value={c.id}>{c.code} — {c.transporter_name}</option>
+                                  <option key={c.id} value={c.id}>{contractLabel(c)}</option>
                                 ))}
                             </select>
                           )}
@@ -2547,10 +2649,9 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
                                 {/* Même tri alphabétique que le mode Presté (#52, #95) :
                                     la liste Mixte avait été oubliée. */}
                                 {[...contracts]
-                                  .sort((a, b) => `${a.code} ${a.transporter_name}`
-                                    .localeCompare(`${b.code} ${b.transporter_name}`, 'fr', { numeric: true }))
+                                  .sort((a, b) => contractLabel(a).localeCompare(contractLabel(b), 'fr', { numeric: true }))
                                   .map((c) => (
-                                    <option key={c.id} value={c.id}>{c.code} — {c.transporter_name}</option>
+                                    <option key={c.id} value={c.id}>{contractLabel(c)}</option>
                                   ))}
                               </select>
                               <select
@@ -2734,8 +2835,15 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
                           {/* Moyen : contrat OU véhicule propre — badge largeur fixe uniforme */}
                           <div className="shrink-0" style={{ width: '82px' }}>
                             {tourContract ? (
-                              <span className="block w-full text-center text-[11px] font-bold px-1 py-0.5 rounded truncate" title={`${tourContract.code} — ${tourContract.transporter_name}`} style={{ backgroundColor: 'rgba(34,197,94,0.1)', color: 'var(--color-success)' }}>
+                              /* #127 : le code court seul (« 115 ») ne disait pas QUEL
+                                 moyen SITTAM : le nom du véhicule s'affiche dessous. */
+                              <span className="block w-full text-center text-[11px] font-bold px-1 py-0.5 rounded truncate leading-tight"
+                                title={`${contractLabel(tourContract)} — ${tourContract.transporter_name}${tourContract.vehicle_code ? ` — Infolog ${tourContract.vehicle_code}` : ''}`}
+                                style={{ backgroundColor: 'rgba(34,197,94,0.1)', color: 'var(--color-success)' }}>
                                 {tourContract.code}
+                                {tourContract.vehicle_name && (
+                                  <span className="block text-[9px] font-semibold truncate">{tourContract.vehicle_name}</span>
+                                )}
                               </span>
                             ) : tour.vehicle_id ? (
                               <span className="block w-full text-center text-[10px] font-bold px-1 py-0.5 rounded truncate" title={`${vehicleMap.get(tour.vehicle_id)?.license_plate ?? ''}${tour.tractor_id ? ' + ' + (vehicleMap.get(tour.tractor_id)?.license_plate ?? '') : ''}`} style={{ backgroundColor: 'rgba(59,130,246,0.1)', color: '#3b82f6' }}>

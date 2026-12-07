@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { QRCodeSVG } from 'qrcode.react'
 import api, { downloadPostierPlanning } from '../services/api'
 import type { Tour, BaseLogistics, Contract, PDV, Volume, ManifestLine, ManifestImportResult, MobileDevice, VehicleSummary, TemperatureClass } from '../types'
-import { TEMPERATURE_COLORS, TOUR_TYPE_LABELS, stopTemperatures } from '../types'
+import { TEMPERATURE_COLORS, TOUR_TYPE_LABELS, stopTemperatures, contractLabel } from '../types'
 import { TourWaybill } from '../components/tour/TourWaybill'
 import { CmrOverlay } from '../components/tour/CmrOverlay'
 import { DriverRouteSheet } from '../components/tour/DriverRouteSheet'
@@ -1252,7 +1252,7 @@ function ReassignInline({ tour, onDone }: { tour: Tour; onDone: () => Promise<vo
         <select value={contractId} onChange={(e) => setContractId(e.target.value ? Number(e.target.value) : '')} className={sel} style={selStyle}>
           <option value="">Contrat…</option>
           {[...contracts].sort((a, b) => a.code.localeCompare(b.code, 'fr', { numeric: true })).map((c) => (
-            <option key={c.id} value={c.id}>{c.code} — {c.transporter_name}</option>
+            <option key={c.id} value={c.id}>{contractLabel(c)}</option>
           ))}
         </select>
       ) : (

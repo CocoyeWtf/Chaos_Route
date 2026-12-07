@@ -17,7 +17,7 @@ from sqlalchemy.orm import selectinload
 
 from app.database import get_db
 from app.models.audit import AuditLog
-from app.models.contract import Contract, effective_vacation
+from app.models.contract import Contract, effective_vacation, contract_vehicle_types
 from app.services.cmro_extraction import billing_type_of
 from app.models.distance_matrix import DistanceMatrix
 from app.models.km_tax import KmTax
@@ -515,11 +515,16 @@ async def _check_vehicle_type_compatibility(
 
     vt = contract.vehicle_type
     vt_value = vt.value if (vt and hasattr(vt, 'value')) else vt
+    tour_vt = (
+        tour_vehicle_type.value if hasattr(tour_vehicle_type, 'value')
+        else tour_vehicle_type
+    )
     if not vt_value:
-        vt_value = (
-            tour_vehicle_type.value if hasattr(tour_vehicle_type, 'value')
-            else tour_vehicle_type
-        )
+        vt_value = tour_vt
+    elif tour_vt and tour_vt != vt_value and tour_vt in contract_vehicle_types(contract):
+        # #122 : la semi standard roule ici en semi courte, c'est ce gabarit
+        # qui se présente au PDV. / The short semi is what reaches the PDV.
+        vt_value = tour_vt
 
     violations: list[str] = []
     for stop in stops_data:
@@ -581,6 +586,13 @@ async def list_tours(
     date_from: str | None = None,
     date_to: str | None = None,
     delivery_date: str | None = None,
+    # #128 — Feuille de travail : journée de prestation, et ses voisines pour
+    # reconnaître les postes de nuit qui chevauchent minuit.
+    delivery_date_from: str | None = None,
+    delivery_date_to: str | None = None,
+    # #89/#131 — True = seulement les tournées pas encore ordonnancées (sans
+    # heure de départ), False = seulement les ordonnancées.
+    scheduled: bool | None = None,
     base_id: int | None = None,
     status: str | None = None,
     include_pooled: bool = Query(
@@ -615,6 +627,14 @@ async def list_tours(
         query = query.where(Tour.date <= date_to)
     if delivery_date is not None:
         query = query.where(Tour.delivery_date == delivery_date)
+    if delivery_date_from is not None:
+        query = query.where(Tour.delivery_date >= delivery_date_from)
+    if delivery_date_to is not None:
+        query = query.where(Tour.delivery_date <= delivery_date_to)
+    if scheduled is True:
+        query = query.where(Tour.departure_time.isnot(None))
+    elif scheduled is False:
+        query = query.where(Tour.departure_time.is_(None))
     if base_id is not None:
         query = query.where(Tour.base_id == base_id)
     if status is not None:
@@ -632,7 +652,11 @@ async def list_tours(
 
 @router.get("/estimated-durations")
 async def estimated_durations(
-    date: str = Query(..., description="Date de la feuille (YYYY-MM-DD)"),
+    date: str | None = Query(None, description="Date de répartition (YYYY-MM-DD)"),
+    # #128 — la feuille de travail montre les tournées à ordonnancer de
+    # plusieurs répartitions : plage de dates de répartition.
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_any_permission(("tour-planning", "read"), ("operations", "read"))),
 ) -> dict[int, int]:
@@ -645,10 +669,14 @@ async def estimated_durations(
     de quai ne dépendent pas de l'heure : on les additionne depuis minuit,
     sans rien enregistrer. / Estimated durations, nothing persisted.
     """
-    tours = (await db.execute(
-        select(Tour).where(Tour.date == date, Tour.total_duration_minutes.is_(None))
-        .options(selectinload(Tour.stops))
-    )).scalars().all()
+    if date is None and (date_from is None or date_to is None):
+        raise HTTPException(status_code=422, detail="date ou date_from + date_to requis")
+    q = select(Tour).where(Tour.total_duration_minutes.is_(None)).options(selectinload(Tour.stops))
+    if date is not None:
+        q = q.where(Tour.date == date)
+    else:
+        q = q.where(Tour.date >= date_from, Tour.date <= date_to)
+    tours = (await db.execute(q)).scalars().all()
     out: dict[int, int] = {}
     for t in tours:
         stops_data = [
@@ -703,7 +731,9 @@ async def available_contracts_for_tours(
     available = [c for c in all_contracts if c.id not in unavailable_ids]
 
     if vehicle_type:
-        available = [c for c in available if not c.vehicle_type or c.vehicle_type.value == vehicle_type]
+        # #122 : une semi standard « semi courte disponible » passe aussi sur
+        # une tournée SEMI_COURTE. / Short-semi capable contracts qualify.
+        available = [c for c in available if not c.vehicle_type or vehicle_type in contract_vehicle_types(c)]
 
     # Filtre selon ce que le transporteur fournit (presté vs mixte/traction).
     # NULL = non renseigné (contrats legacy) → laissé passer pour ne rien
@@ -775,6 +805,7 @@ async def available_contracts_for_tours(
             "tailgate_type": c.tailgate_type.value if (c.tailgate_type and hasattr(c.tailgate_type, 'value')) else c.tailgate_type,
             "provides_tractor": c.provides_tractor,
             "provides_trailer": c.provides_trailer,
+            "short_semi_available": c.short_semi_available,
             "trailer_supply": (effective_trailer_supply(c).value if effective_trailer_supply(c) else None),
             "start_date": c.start_date,
             "end_date": c.end_date,
@@ -1836,6 +1867,58 @@ async def schedule_pooled_tours(
     }
 
 
+class PoolSendRequest(BaseModel):
+    """Renvoyer des tournées au pot depuis l'ordonnancement (#125)."""
+    tour_ids: list[int] = Field(min_length=1, max_length=200)
+
+
+@router.post("/pooled/send")
+async def send_tours_to_pool(
+    data: PoolSendRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission("tour-planning", "update")),
+):
+    """Envoyer au pot des tournées déjà construites (#125).
+
+    Gaetan : « si on oublie de cocher la case "envoyer au pot" lors de la
+    construction, on ne sait pas rattraper le coup dans l'ordo ». Même effet
+    que la case : la tournée garde ses PDV et ses volumes, et sort des listes
+    du jour jusqu'à ce qu'on lui redonne une date (/pooled/schedule).
+
+    Seules les tournées en BROUILLON et PAS ENCORE ORDONNANCÉES (sans heure de
+    départ) partent au pot : une tournée planifiée porte un contrat, un coût et
+    des horaires attachés à SA journée — on retire d'abord sa planification.
+    / Only unscheduled draft tours can be pooled.
+    """
+    result = await db.execute(select(Tour).where(Tour.id.in_(data.tour_ids)))
+    tours = result.scalars().all()
+    trouves = {t.id for t in tours}
+
+    envoyees: list[str] = []
+    refusees: list[dict] = []
+    for tour in tours:
+        status = tour.status.value if hasattr(tour.status, "value") else tour.status
+        if tour.pooled:
+            refusees.append({"tour_code": tour.code, "raison": "déjà au pot"})
+            continue
+        if status != "DRAFT":
+            refusees.append({"tour_code": tour.code, "raison": "tournée validée"})
+            continue
+        if tour.departure_time or tour.contract_id or tour.tractor_id:
+            refusees.append({"tour_code": tour.code, "raison": "déjà ordonnancée : retirez d'abord sa planification"})
+            continue
+        tour.pooled = True
+        envoyees.append(tour.code)
+        await _log_audit(db, "tour", tour.id, "POOL_SEND", user, {"date": tour.date})
+
+    await db.flush()
+    return {
+        "sent": envoyees,
+        "refused": refusees,
+        "introuvables": [i for i in data.tour_ids if i not in trouves],
+    }
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Navette inter-bases (#43)
 #
@@ -2783,6 +2866,9 @@ async def create_tour(
         capacity_eqp=data.capacity_eqp,
         contract_id=data.contract_id,
         departure_time=data.departure_time,
+        # #129 — La date de livraison était ignorée à la création : un tour
+        # surprise (créé déjà horodaté) n'apparaissait alors nulle part.
+        delivery_date=data.delivery_date,
         return_time=return_time,
         total_km=total_km,
         total_duration_minutes=total_duration,

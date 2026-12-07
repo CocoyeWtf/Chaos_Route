@@ -155,5 +155,10 @@ async def test_87_meme_base_deja_chargee_a_une_autre_heure(client, db_session, t
     assert body["other_bases"] == []
     assert sum(b["count"] for b in body["same_base"]) == 1
     assert "1 ligne(s)" in body["message"]
+    # #87 (suite, 02/12) — « il signale juste que 73 lignes ont été importées.
+    # De quoi, aucune idée » : la classe de température est donnée.
+    tc = body["same_base"][0]["temperature_class"]
+    assert tc in ("SEC", "FRAIS", "GEL")
+    assert tc in body["message"]
     n = (await db_session.execute(select(Volume).where(Volume.base_origin_id == r["base"]))).scalars().all()
     assert len(n) == 1  # rien d'importé sans confirmation

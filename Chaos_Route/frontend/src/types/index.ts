@@ -281,6 +281,13 @@ export function driverWorksOn(workDays: string | null | undefined, isoDate: stri
   return workDays.split(',').map((x) => x.trim().toUpperCase()).includes(code)
 }
 
+/** #126 — Libellé d'un moyen presté : « 075 — GREG 1 » (code court + nom du
+ *  véhicule), le transporteur seulement à défaut de nom de véhicule. Plusieurs
+ *  contrats SITTAM se distinguent ainsi d'un coup d'œil. */
+export function contractLabel(c: { code: string; vehicle_name?: string | null; transporter_name: string }): string {
+  return `${c.code} — ${c.vehicle_name || c.transporter_name}`
+}
+
 export interface BaseDriver {
   id: number
   /* #89 — sites auxquels il peut être prêté (« 3|5 », vide = partout) */
@@ -578,6 +585,8 @@ export interface Contract {
   /* #89 — site habituel et sites de prêt (« 3|5 », vide = partout) */
   home_base_id?: number | null
   loan_base_ids?: string | null
+  /* #122 — semi standard dont le transporteur dispose aussi d'une semi courte */
+  short_semi_available?: boolean | null
   carrier?: Carrier
 }
 

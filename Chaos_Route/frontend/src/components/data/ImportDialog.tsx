@@ -19,7 +19,7 @@ interface BaseWarning {
   other_bases: { base: string; count: number }[]
   /* #87 suite : volumes déjà présents sur la MÊME base ce jour-là, à une autre
      heure de répartition (le doublon exact compare aussi l'heure). */
-  same_base?: { base: string; dispatch_time: string; count: number }[]
+  same_base?: { base: string; dispatch_time: string; temperature_class?: string; count: number }[]
   new_row_count: number
 }
 
@@ -276,8 +276,29 @@ export function ImportDialog({ open, onClose, entityType, onSuccess }: ImportDia
                 <p className="text-xs font-semibold" style={{ color: 'var(--color-danger)' }}>
                   ⚠ {(baseWarning.same_base ?? []).reduce((n, b) => n + b.count, 0)} ligne(s) de volumes sont déjà
                   dans le système pour {[...new Set((baseWarning.same_base ?? []).map((b) => b.base))].join(', ')} ce jour-là
-                  (répartition de {(baseWarning.same_base ?? []).map((b) => `${b.dispatch_time || 'heure inconnue'} : ${b.count}`).join(', ')}).
-                  Importer ajoutera ces lignes en plus — risque de doublon.
+                  :
+                </p>
+              )}
+              {/* #87 suite : ventilation par température — 73 GEL déjà là quand on
+                  importe du FRAIS n'est pas un doublon / Split by temperature class */}
+              {(baseWarning.same_base ?? []).length > 0 && (
+                <ul className="text-xs list-disc pl-5" style={{ color: 'var(--text-primary)' }}>
+                  {(baseWarning.same_base ?? []).map((b, i) => {
+                    const same = !!temperatureClass && b.temperature_class === temperatureClass
+                    return (
+                      <li key={i} style={{ fontWeight: same ? 700 : 400, color: same ? 'var(--color-danger)' : undefined }}>
+                        {b.count} ligne(s) <strong>{b.temperature_class || 'température inconnue'}</strong>
+                        {' '}— répartition de {b.dispatch_time || 'heure inconnue'}
+                        {same && ' — même température que votre import : doublon probable'}
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+              {(baseWarning.same_base ?? []).length > 0 && (
+                <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  Vous importez du <strong>{temperatureClass || '(température lue dans le fichier)'}</strong>.
+                  Importer ajoutera ces lignes en plus{temperatureClass && (baseWarning.same_base ?? []).some((b) => b.temperature_class === temperatureClass) ? ' — risque de doublon.' : '.'}
                 </p>
               )}
               {baseWarning.other_bases.length > 0 && (

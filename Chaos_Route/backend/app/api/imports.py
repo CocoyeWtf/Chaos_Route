@@ -1001,16 +1001,27 @@ async def import_data(
             same_base: list[dict] = []
             if mode == "check" and (dispatch_date or dates_in_file):
                 sb_scope = [Volume.dispatch_date == dispatch_date] if dispatch_date else [Volume.date.in_(list(dates_in_file))]
+                # #87 (suite, 02/12) — Gaetan : « il signale juste que 73 lignes
+                # ont été importées. De quoi, aucune idée. » On ventile donc
+                # aussi par classe de température (73 GEL déjà là, on importe
+                # du FRAIS : pas un doublon). / Also split by temperature class.
                 sb_res = await db.execute(
-                    select(BaseLogistics.code, BaseLogistics.name, Volume.dispatch_time, func.count(Volume.id))
+                    select(
+                        BaseLogistics.code, BaseLogistics.name, Volume.dispatch_time,
+                        Volume.temperature_class, func.count(Volume.id),
+                    )
                     .join(BaseLogistics, BaseLogistics.id == Volume.base_origin_id)
                     .where(*sb_scope, Volume.base_origin_id.in_(list(base_ids_in_file)))
-                    .group_by(BaseLogistics.code, BaseLogistics.name, Volume.dispatch_time)
-                    .order_by(BaseLogistics.code, Volume.dispatch_time)
+                    .group_by(BaseLogistics.code, BaseLogistics.name, Volume.dispatch_time, Volume.temperature_class)
+                    .order_by(BaseLogistics.code, Volume.dispatch_time, Volume.temperature_class)
                 )
                 same_base = [
-                    {"base": f"{c} — {n}", "dispatch_time": t or "", "count": k}
-                    for c, n, t, k in sb_res.all()
+                    {
+                        "base": f"{c} — {n}", "dispatch_time": t or "",
+                        "temperature_class": (tc.value if hasattr(tc, "value") else tc) or "",
+                        "count": k,
+                    }
+                    for c, n, t, tc, k in sb_res.all()
                 ]
             if mode == "check" and (other_bases or same_base) and not existing_groups:
                 imp_res = await db.execute(
@@ -1027,7 +1038,10 @@ async def import_data(
                         (
                             f"Ce jour porte déjà {sum(b['count'] for b in same_base)} ligne(s) de volumes pour "
                             + ", ".join(sorted({b['base'] for b in same_base}))
-                            + " (répartition de " + ", ".join(b['dispatch_time'] or "heure inconnue" for b in same_base) + ")."
+                            + " (" + ", ".join(
+                                f"{b['count']} {b['temperature_class'] or 'température ?'} répartition de {b['dispatch_time'] or 'heure inconnue'}"
+                                for b in same_base
+                            ) + ")."
                         ) if same_base else "",
                         (
                             "Ce jour porte déjà des volumes de : "

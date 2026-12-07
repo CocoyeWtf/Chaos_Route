@@ -119,6 +119,11 @@ export default function ContractManagement() {
     { key: 'vehicle_name', label: t('contracts.vehicleName'), type: 'text' },
     { key: 'temperature_type', label: t('vehicles.temperatureType'), type: 'select', options: tempOptions },
     { key: 'vehicle_type', label: t('vehicles.vehicleType'), type: 'select', options: vehicleTypeOptions },
+    /* #122 — semi standard dont le transporteur a aussi une semi courte (VDV) */
+    {
+      key: 'short_semi_available', label: 'Semi courte disponible', type: 'checkbox',
+      helperText: 'Pour une semi : le transporteur peut aussi venir en semi courte. Le contrat est alors proposé sur les tournées « semi courte ».',
+    },
     // Capacité + Hayon
     { key: 'capacity_eqp', label: t('contracts.capacity'), type: 'number', min: 1 },
     { key: 'capacity_weight_kg', label: t('vehicles.capacityWeight'), type: 'number', min: 0 },

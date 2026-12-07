@@ -33,9 +33,11 @@ interface Props {
   /** Date affichée à l'ordonnancement : la cible proposée par défaut. */
   targetDate: string
   onScheduled: () => void
+  /** Change quand l'ordonnancement envoie des tournées au pot (#125). */
+  refreshKey?: number
 }
 
-export function PooledToursPanel({ bases, targetDate, onScheduled }: Props) {
+export function PooledToursPanel({ bases, targetDate, onScheduled, refreshKey }: Props) {
   const [open, setOpen] = useState(false)
   const [tours, setTours] = useState<PooledTour[]>([])
   const [count, setCount] = useState(0)
@@ -51,7 +53,7 @@ export function PooledToursPanel({ bases, targetDate, onScheduled }: Props) {
       .catch(() => { setCount(0); setTours([]) })
   }, [])
 
-  useEffect(() => { charger() }, [charger])
+  useEffect(() => { charger() }, [charger, refreshKey])
   useEffect(() => { setDate(targetDate) }, [targetDate])
 
   /* Code seul (#125) : « 092 MEA » suffit, le nom complet passe en infobulle

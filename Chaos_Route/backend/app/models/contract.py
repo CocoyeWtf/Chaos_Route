@@ -143,6 +143,12 @@ class Contract(Base, TenantMixin):
     # un chauffeur de Trazegnies fait parfois un tour à Gosselies.
     home_base_id: Mapped[int | None] = mapped_column(ForeignKey("bases_logistics.id"), nullable=True)
     loan_base_ids: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # #122 — Gaetan : « le transporteur VDV dispose d'une semi courte ; tous ses
+    # moyens peuvent rouler avec ». Le contrat reste typé SEMI (capacité,
+    # coûts) mais devient éligible aux tournées SEMI_COURTE (PDV qui refusent
+    # la semi standard). NULL/False = non. / Standard semi contract that can
+    # also run the carrier's short semi.
+    short_semi_available: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     # Relations
     region: Mapped["Region"] = relationship(back_populates="contracts")
@@ -155,6 +161,22 @@ class Contract(Base, TenantMixin):
 
     def __repr__(self) -> str:
         return f"<Contract {self.code} - {self.transporter_name}>"
+
+
+def contract_vehicle_types(contract) -> set[str]:
+    """Gabarits qu'un contrat peut présenter (#122).
+
+    Son type de véhicule, plus SEMI_COURTE pour une semi standard dont le
+    transporteur dispose aussi d'une semi courte. Vide = non renseigné.
+    """
+    vt = getattr(contract, "vehicle_type", None)
+    vt_value = vt.value if (vt is not None and hasattr(vt, "value")) else vt
+    if not vt_value:
+        return set()
+    out = {vt_value}
+    if vt_value == "SEMI" and getattr(contract, "short_semi_available", None):
+        out.add("SEMI_COURTE")
+    return out
 
 
 def effective_trailer_supply(contract) -> TrailerSupply | None:

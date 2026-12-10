@@ -139,7 +139,7 @@ def _build_trips(ctx: PlanContext, loads, compat_f, fams, fam_keys, seconds: flo
     # Temps : quai au départ, chargement de chaque charge sur l'arc qui y mène
     tm = [[0 if a == b else service[a] + tmin[a][b] + ((p.base_dock_minutes if a == 0 else 0) + load_min[b] if b else 0)
            for b in range(NL + 1)] for a in range(NL + 1)]
-    C = shift_day(ctx.dispatch_date, p.deadline_day_offset)
+    C = shift_day(ctx.dispatch_date, p.max_deadline_offset)
     horizon = day_offset(ctx.dispatch_date, C) + 1440 + p.late_tolerance_minutes
     routing.AddDimension(routing.RegisterTransitMatrix(tm), 24 * 60, horizon, False, "Time")
     time = routing.GetDimensionOrDie("Time")
@@ -256,7 +256,7 @@ def _trip_options(ctx: PlanContext, trips: list[dict], out: dict, offset: int = 
     chargement compris, retard), moyens compatibles, km, taxe."""
     p = ctx.params
     res = ctx.resources
-    horizon = day_offset(ctx.dispatch_date, shift_day(ctx.dispatch_date, p.deadline_day_offset)) + 1440 + p.late_tolerance_minutes
+    horizon = day_offset(ctx.dispatch_date, shift_day(ctx.dispatch_date, p.max_deadline_offset)) + 1440 + p.late_tolerance_minutes
     infos = []
     for k, tr in enumerate(trips):
         ti = offset + k
@@ -436,7 +436,7 @@ def _cpsat(ctx: PlanContext, infos: list[dict], hint: dict, seconds: float):
     p = ctx.params
     res = ctx.resources
     model = cp_model.CpModel()
-    H = day_offset(ctx.dispatch_date, shift_day(ctx.dispatch_date, p.deadline_day_offset)) + 2 * 1440
+    H = day_offset(ctx.dispatch_date, shift_day(ctx.dispatch_date, p.max_deadline_offset)) + 2 * 1440
     late_c = int(round(p.late_cost_per_minute * 100))
     early_c = int(round(p.early_cost_per_hour * 100 / 60))
     objective = []

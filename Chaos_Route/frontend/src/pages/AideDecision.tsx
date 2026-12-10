@@ -57,32 +57,42 @@ function err(e: unknown): string {
   return typeof d === 'string' ? d : 'Erreur'
 }
 
-/* Libellés et aide des paramètres / Parameter labels and help */
-const PARAM_DEFS: { key: string; label: string; help: string; group: string; options?: [string, string][] }[] = [
-  { key: 'objective', label: 'Objectif', group: 'Objectif', help: 'Coût minimum, ou moins de moyens (quand ils manquent), ou au plus tôt.', options: [['cost', 'Coût minimum'], ['vehicles', 'Moins de moyens'], ['punctuality', 'Au plus tôt']] },
-  { key: 'vehicle_penalty', label: 'Pénalité par moyen (€)', group: 'Objectif', help: 'Objectif « moins de moyens » : coût ajouté à chaque moyen utilisé.' },
-  { key: 'early_cost_per_hour', label: 'Coût du retard sur « au plus tôt » (€/h)', group: 'Objectif', help: 'Objectif « au plus tôt » et consignes « au plus tôt ».' },
-  { key: 'late_cost_per_minute', label: 'Pénalité de retard CDC (€/min)', group: 'Objectif', help: 'Au-delà de l’échéance 06:00 / 09:00.' },
-  { key: 'deadline_day_offset', label: 'Livraison au plus tard à A+', group: 'Cahier des charges', help: 'Jour C = jour de commande A (date de répartition) + n (cycle normal : 2).' },
-  { key: 'prep_start_day_offset', label: 'Début de préparation à A+', group: 'Base', help: '1 = jour B (cycle normal) ; 0 = avance de phase dès le jour A.' },
-  { key: 'prep_start_time', label: 'Heure de début de préparation', group: 'Base', help: 'Ouverture de la base (souvent 05:00 ou 06:00).' },
-  { key: 'sas_deadline', label: 'Échéance PDV avec SAS', group: 'Cahier des charges', help: 'Heure limite le jour C.' },
-  { key: 'non_sas_deadline', label: 'Échéance PDV sans SAS', group: 'Cahier des charges', help: 'Heure limite le jour C.' },
-  { key: 'late_tolerance_minutes', label: 'Retard maximum toléré (min)', group: 'Cahier des charges', help: 'Au-delà, le PDV est déclaré non livrable plutôt que livré en retard.' },
-  { key: 'release_offset_minutes', label: 'Délai minimal arrivée des volumes → prêts (min)', group: 'Base', help: 'Délai plancher après l’heure de répartition.' },
-  { key: 'base_dock_minutes', label: 'Mise à quai à la base (min)', group: 'Base', help: 'À chaque rotation.' },
-  { key: 'loading_eqc_per_hour', label: 'Cadence de chargement (EQC/h)', group: 'Base', help: 'Ex. 30 palettes à l’heure.' },
-  { key: 'max_trips', label: 'Rotations maximum par moyen', group: 'Moyens et chauffeurs', help: 'Plafond technique ; l’amplitude et le plan décident (souvent 1-2, parfois 3).' },
-  { key: 'max_trip_minutes', label: 'Durée maximum d’une tournée (min)', group: 'Moyens et chauffeurs', help: 'Règle des 10 h de l’ordonnancement.' },
-  { key: 'normal_work_minutes', label: 'Journée normale (min)', group: 'Moyens et chauffeurs', help: 'Au-delà : heures supplémentaires.' },
-  { key: 'overtime_cost_per_hour', label: 'Coût d’une heure sup (€/h)', group: 'Moyens et chauffeurs', help: 'Si le contrat n’a pas de coût horaire.' },
-  { key: 'max_amplitude_minutes', label: 'Amplitude maximum (min)', group: 'Moyens et chauffeurs', help: 'Limite légale, jamais dépassée.' },
-  { key: 'include_own_fleet', label: 'Utiliser le parc propre', group: 'Parc propre', help: 'Chauffeurs base ; à activer quand ses coûts sont validés.' },
-  { key: 'own_cost_per_km', label: 'Parc propre : coût au km (€)', group: 'Parc propre', help: '' },
-  { key: 'own_driver_cost_per_hour', label: 'Parc propre : coût horaire chauffeur (€)', group: 'Parc propre', help: '' },
-  { key: 'own_capacity_eqp', label: 'Parc propre : capacité (EQC)', group: 'Parc propre', help: '' },
-  { key: 'time_limit_seconds', label: 'Temps de calcul (s)', group: 'Calcul', help: 'Plus long = meilleur résultat.' },
-  { key: 'plan_tolerance_minutes', label: 'Tolérance « respect du plan » (min)', group: 'Calcul', help: 'Pour le taux de respect du plan de tour.' },
+/* Libellés et aide des paramètres / Parameter labels and help.
+   Organisation demandée par Dominic (10/12) : pas de pénalité (le cahier des
+   charges est une règle, suivie par le KPI de ponctualité PDV) ; cahier des
+   charges par température ; un bloc par base ; moyens et chauffeurs =
+   réglementation. */
+type ParamDef = { key: string; label: string; help: string; options?: [string, string][] }
+const OBJECTIVE_DEFS: ParamDef[] = [
+  { key: 'objective', label: 'Objectif du calcul', help: 'Coût minimum ; moins de moyens (quand ils manquent) ; au plus tôt (même si plus cher).', options: [['cost', 'Coût minimum'], ['vehicles', 'Moins de moyens'], ['punctuality', 'Au plus tôt']] },
+  { key: 'vehicle_penalty', label: 'Poids d’un moyen de plus', help: 'Objectif « moins de moyens » : plus il est haut, plus l’outil évite d’ouvrir un moyen. Ce n’est pas un coût facturé.' },
+  { key: 'early_cost_per_hour', label: 'Poids « au plus tôt » (par heure)', help: 'Objectif « au plus tôt » et consignes « au plus tôt ». Ce n’est pas un coût facturé.' },
+]
+const TEMPS: [string, string][] = [['sec', 'Sec'], ['frais', 'Frais'], ['gel', 'Gel']]
+const BASE_DEFS: ParamDef[] = [
+  { key: 'prep_start_day_offset', label: 'Préparation dès A+', help: '1 = jour B (cycle normal) ; 0 = avance de phase dès le jour A.' },
+  { key: 'prep_start_time', label: 'Heure d’ouverture / début de prép', help: 'Souvent 05:00 ou 06:00.' },
+  { key: 'release_offset_minutes', label: 'Délai mini volumes → prêts (min)', help: 'Après l’heure de répartition.' },
+  { key: 'base_dock_minutes', label: 'Mise à quai (min)', help: 'À chaque rotation.' },
+  { key: 'loading_eqc_per_hour', label: 'Cadence de chargement (EQC/h)', help: 'Ex. 30 palettes à l’heure.' },
+  { key: 'semi_preloaded', label: 'Semi préchargée', help: 'Le chauffeur attache une remorque déjà chargée : seule la mise à quai compte dans sa journée.' },
+]
+const REGLEMENTATION_DEFS: ParamDef[] = [
+  { key: 'max_amplitude_minutes', label: 'Amplitude maximum (min)', help: 'Jamais dépassée.' },
+  { key: 'normal_work_minutes', label: 'Journée normale (min)', help: 'Au-delà : heures supplémentaires.' },
+  { key: 'max_trip_minutes', label: 'Durée maximum d’une tournée (min)', help: 'Règle des 10 h.' },
+  { key: 'max_trips', label: 'Rotations maximum par moyen', help: 'Plafond technique ; l’amplitude décide (souvent 1-2, parfois 3).' },
+]
+const COUTS_DEFS: ParamDef[] = [
+  { key: 'overtime_cost_per_hour', label: 'Coût d’une heure sup (€/h)', help: 'Si le contrat n’a pas de coût horaire.' },
+  { key: 'include_own_fleet', label: 'Utiliser le parc propre', help: 'Chauffeurs base ; à activer quand ses coûts sont validés.' },
+  { key: 'own_cost_per_km', label: 'Parc propre : coût au km (€)', help: '' },
+  { key: 'own_driver_cost_per_hour', label: 'Parc propre : coût horaire chauffeur (€)', help: '' },
+  { key: 'own_capacity_eqp', label: 'Parc propre : capacité (EQC)', help: '' },
+]
+const CALCUL_DEFS: ParamDef[] = [
+  { key: 'time_limit_seconds', label: 'Temps de calcul (s)', help: 'Plus long = meilleur résultat.' },
+  { key: 'plan_tolerance_minutes', label: 'Tolérance « respect du plan » (min)', help: 'Pour le taux de respect du plan de tour.' },
 ]
 
 function KpiTable({ a, b, labelA, labelB }: { a: Kpis; b?: Kpis; labelA: string; labelB?: string }) {
@@ -284,18 +294,26 @@ export default function AideDecision() {
   /* ── Paramètres ── */
   const [params, setParams] = useState<Params | null>(null)
   const [defaults, setDefaults] = useState<Params>({})
+  const [baseParams, setBaseParams] = useState<Record<string, Params>>({})
   const [paramsMsg, setParamsMsg] = useState<string | null>(null)
   useEffect(() => {
     if (tab !== 'params' || params) return
-    api.get('/aide-decision/params').then((r) => { setParams(r.data.values); setDefaults(r.data.defaults) }).catch(() => {})
+    api.get('/aide-decision/params').then((r) => { setParams(r.data.values); setDefaults(r.data.defaults); setBaseParams(r.data.bases ?? {}) }).catch(() => {})
   }, [tab, params])
   const saveParams = async () => {
     if (!params) return
     try {
-      const { data } = await api.put('/aide-decision/params', params)
-      setParams(data.values); setParamsMsg('Paramètres enregistrés.')
+      /* Une case de base vide = revenir au réglage commun */
+      const bases: Record<string, Params> = {}
+      for (const b of bases_list()) {
+        const cur = baseParams[String(b.id)] ?? {}
+        bases[String(b.id)] = Object.fromEntries(BASE_DEFS.map((d) => [d.key, cur[d.key] ?? '']))
+      }
+      const { data } = await api.put('/aide-decision/params', { values: params, bases })
+      setParams(data.values); setBaseParams(data.bases ?? {}); setParamsMsg('Paramètres enregistrés.')
     } catch (e) { setParamsMsg(err(e)) }
   }
+  const bases_list = () => bases
 
   const tabBtn = (k: typeof tab, label: string) => (
     <button onClick={() => setTab(k)} className="px-3 py-1.5 rounded-lg text-sm font-semibold border"
@@ -541,44 +559,113 @@ export default function AideDecision() {
         </div>
       )}
 
-      {tab === 'params' && params && (
-        <div className="rounded-lg border p-3 flex flex-col gap-3 max-w-[900px]" style={box}>
-          {[...new Set(PARAM_DEFS.map((p) => p.group))].map((g) => (
-            <div key={g}>
-              <div className="text-sm font-bold mb-1">{g}</div>
-              <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))' }}>
-                {PARAM_DEFS.filter((p) => p.group === g).map((p) => {
-                  const v = params[p.key]
-                  const set = (val: number | string | boolean) => setParams({ ...params, [p.key]: val })
+      {tab === 'params' && params && (() => {
+        const field = (d: ParamDef, value: unknown, onChange: (v: number | string | boolean | '') => void, placeholder?: string) => (
+          d.options ? (
+            <select disabled={!canUpdate} value={String(value)} onChange={(e) => onChange(e.target.value)} className="w-full px-2 py-1 rounded border text-sm" style={INPUT}>
+              {d.options.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+            </select>
+          ) : typeof defaults[d.key] === 'boolean' ? (
+            placeholder !== undefined ? (
+              <select disabled={!canUpdate} value={value === undefined || value === '' ? '' : String(value)} onChange={(e) => onChange(e.target.value === '' ? '' : e.target.value === 'true')} className="w-full px-2 py-1 rounded border text-sm" style={INPUT}>
+                <option value="">Commun ({placeholder})</option><option value="true">Oui</option><option value="false">Non</option>
+              </select>
+            ) : <input disabled={!canUpdate} type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked)} className="accent-orange-500" />
+          ) : typeof defaults[d.key] === 'number' ? (
+            <input disabled={!canUpdate} type="number" step="any" value={value === undefined || value === '' ? '' : String(value)} placeholder={placeholder}
+              onChange={(e) => onChange(e.target.value === '' ? '' : Number(e.target.value))} className="w-full px-2 py-1 rounded border text-sm" style={INPUT} />
+          ) : (
+            <input disabled={!canUpdate} value={value === undefined ? '' : String(value)} placeholder={placeholder}
+              onChange={(e) => onChange(e.target.value)} className="w-full px-2 py-1 rounded border text-sm" style={INPUT} />
+          )
+        )
+        const block = (title: string, defs: ParamDef[], note?: string) => (
+          <div className="rounded-lg border p-3" style={box}>
+            <div className="text-sm font-bold">{title}</div>
+            {note && <div className="text-[11px] mb-1" style={{ color: 'var(--text-muted)' }}>{note}</div>}
+            <div className="grid gap-2 mt-1" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))' }}>
+              {defs.map((d) => (
+                <div key={d.key} title={d.help}>
+                  <label className="block text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>{d.label}</label>
+                  {field(d, params[d.key], (v) => setParams({ ...params, [d.key]: v as number | string | boolean }))}
+                  {d.help && <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{d.help}</div>}
+                </div>
+              ))}
+            </div>
+          </div>
+        )
+        return (
+          <div className="flex flex-col gap-3 max-w-[1100px]">
+            {block('Objectif', OBJECTIVE_DEFS, 'Pas de pénalité : le cahier des charges est une règle à respecter, suivie par le KPI de ponctualité PDV.')}
+
+            <div className="rounded-lg border p-3" style={box}>
+              <div className="text-sm font-bold">Cahier des charges (par température)</div>
+              <div className="text-[11px] mb-1" style={{ color: 'var(--text-muted)' }}>Commande le jour A (date de répartition) : livraison au plus tard le jour C = A + n, avant l’heure limite.</div>
+              <table className="text-xs border-separate" style={{ borderSpacing: '6px 2px' }}>
+                <thead><tr style={{ color: 'var(--text-muted)' }}><th className="text-left">Température</th><th className="text-left">Jour C = A +</th><th className="text-left">Heure limite PDV avec SAS</th><th className="text-left">Heure limite PDV sans SAS</th></tr></thead>
+                <tbody>
+                  {TEMPS.map(([t, label]) => (
+                    <tr key={t}>
+                      <td className="font-semibold pr-2">{label}</td>
+                      {(['deadline_day_offset_', 'sas_deadline_', 'non_sas_deadline_'] as const).map((k) => (
+                        <td key={k} className="w-40">
+                          {field({ key: k + t, label: '', help: '' }, params[k + t], (v) => setParams({ ...params, [k + t]: v as number | string }))}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="rounded-lg border p-3" style={box}>
+              <div className="text-sm font-bold">Bases</div>
+              <div className="text-[11px] mb-2" style={{ color: 'var(--text-muted)' }}>Valeurs communes, puis un bloc par base : une case vide reprend la valeur commune.</div>
+              <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))' }}>
+                {BASE_DEFS.map((d) => (
+                  <div key={d.key} title={d.help}>
+                    <label className="block text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>{d.label} — commun</label>
+                    {field(d, params[d.key], (v) => setParams({ ...params, [d.key]: v as number | string | boolean }))}
+                  </div>
+                ))}
+              </div>
+              <div className="flex flex-col gap-2 mt-3">
+                {bases.map((b) => {
+                  const cur = baseParams[String(b.id)] ?? {}
+                  const custom = Object.keys(cur).length > 0
                   return (
-                    <div key={p.key} title={p.help}>
-                      <label className="block text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>{p.label}</label>
-                      {p.options ? (
-                        <select disabled={!canUpdate} value={String(v)} onChange={(e) => set(e.target.value)} className="w-full px-2 py-1 rounded border text-sm" style={INPUT}>
-                          {p.options.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-                        </select>
-                      ) : typeof defaults[p.key] === 'boolean' ? (
-                        <input disabled={!canUpdate} type="checkbox" checked={!!v} onChange={(e) => set(e.target.checked)} className="accent-orange-500" />
-                      ) : typeof defaults[p.key] === 'number' ? (
-                        <input disabled={!canUpdate} type="number" step="any" value={String(v)} onChange={(e) => set(Number(e.target.value))} className="w-full px-2 py-1 rounded border text-sm" style={INPUT} />
-                      ) : (
-                        <input disabled={!canUpdate} value={String(v)} onChange={(e) => set(e.target.value)} className="w-full px-2 py-1 rounded border text-sm" style={INPUT} />
-                      )}
-                      {p.help && <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{p.help}{defaults[p.key] !== undefined && defaults[p.key] !== v ? ` (défaut : ${String(defaults[p.key])})` : ''}</div>}
+                    <div key={b.id} className="rounded border p-2" style={{ borderColor: custom ? 'var(--color-primary)' : 'var(--border-color)' }}>
+                      <div className="text-xs font-bold mb-1">{b.code} — {b.name}{custom ? '' : ' (réglages communs)'}</div>
+                      <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))' }}>
+                        {BASE_DEFS.map((d) => (
+                          <div key={d.key} title={d.help}>
+                            <label className="block text-[10px]" style={{ color: 'var(--text-muted)' }}>{d.label}</label>
+                            {field(d, cur[d.key], (v) => {
+                              const next = { ...cur }
+                              if (v === '') delete next[d.key]; else next[d.key] = v
+                              setBaseParams({ ...baseParams, [String(b.id)]: next })
+                            }, String(params[d.key] === true ? 'oui' : params[d.key] === false ? 'non' : params[d.key]))}
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )
                 })}
               </div>
             </div>
-          ))}
-          {canUpdate && (
-            <div className="flex items-center gap-3">
-              <button onClick={saveParams} className="px-3 py-1.5 rounded-lg text-sm font-semibold text-white" style={{ backgroundColor: 'var(--color-primary)' }}>Enregistrer</button>
-              {paramsMsg && <span className="text-sm">{paramsMsg}</span>}
-            </div>
-          )}
-        </div>
-      )}
+
+            {block('Réglementation (temps de travail)', REGLEMENTATION_DEFS, 'Règles légales et internes : à ne modifier qu’en cas d’évolution de la réglementation ou d’accord d’entreprise.')}
+            {block('Coûts', COUTS_DEFS)}
+            {block('Calcul', CALCUL_DEFS)}
+            {canUpdate && (
+              <div className="flex items-center gap-3">
+                <button onClick={saveParams} className="px-3 py-1.5 rounded-lg text-sm font-semibold text-white" style={{ backgroundColor: 'var(--color-primary)' }}>Enregistrer</button>
+                {paramsMsg && <span className="text-sm">{paramsMsg}</span>}
+              </div>
+            )}
+          </div>
+        )
+      })()}
     </div>
   )
 }

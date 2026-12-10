@@ -190,12 +190,14 @@ def build_pdf(cmp_: dict, base: BaseLogistics, generated_at: datetime) -> bytes:
     # 6. Réglages / Parameters
     pr = cmp_["params"]
     story += [Spacer(1, 6), Paragraph("Réglages de l'optimiseur pour ce calcul", h2), Paragraph(
-        f"Objectif : {pr['objective']} · livraison au plus tard A+{pr['deadline_day_offset']} "
-        f"{pr['sas_deadline']} (SAS) / {pr['non_sas_deadline']} (sans SAS) · préparation dès A+{pr['prep_start_day_offset']} "
-        f"{pr['prep_start_time']} · quai {pr['base_dock_minutes']} min + {pr['loading_eqc_per_hour']:g} EQC/h · "
-        f"rotations max {pr['max_trips']} · journée normale {pr['normal_work_minutes'] // 60} h · amplitude max "
-        f"{pr['max_amplitude_minutes'] // 60} h · heure sup {pr['overtime_cost_per_hour']:g} €/h · parc propre "
-        f"{'oui' if pr['include_own_fleet'] else 'non'}.", small)]
+        f"Objectif : {pr['objective']} · cahier des charges : "
+        + " ; ".join(f"{t.upper()} A+{pr['deadline_day_offset_' + t]} {pr['sas_deadline_' + t]} (SAS) / "
+                     f"{pr['non_sas_deadline_' + t]}" for t in ("sec", "frais", "gel"))
+        + f" · base : préparation dès A+{pr['prep_start_day_offset']} {pr['prep_start_time']}, quai "
+        f"{pr['base_dock_minutes']} min + {pr['loading_eqc_per_hour']:g} EQC/h, semi préchargée "
+        f"{'oui' if pr['semi_preloaded'] else 'non'} · réglementation : rotations max {pr['max_trips']}, journée "
+        f"normale {pr['normal_work_minutes'] // 60} h, amplitude max {pr['max_amplitude_minutes'] // 60} h · heure sup "
+        f"{pr['overtime_cost_per_hour']:g} €/h · parc propre {'oui' if pr['include_own_fleet'] else 'non'}.", small)]
     doc.build(story)
     return buf.getvalue()
 

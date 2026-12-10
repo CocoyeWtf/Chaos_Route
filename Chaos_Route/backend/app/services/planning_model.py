@@ -12,7 +12,7 @@ Temps : minutes absolues depuis le jour B (date de répartition) à 00:00.
 
 Cahier des charges (Dominic, 10/12) : commande le jour A, livrée au plus tard
 le jour C avant 06:00 (PDV avec SAS) ou 09:00 (sans SAS). Cycle normal : prép
-en B, livraison en C = B + 1 (paramètre `deadline_day_offset`).
+en B, livraison au plus tard en C = A + n, par température (`PlannerParams.cdc`).
 """
 
 from __future__ import annotations
@@ -51,13 +51,20 @@ MULTI_TEMP_TYPES = {"BI_TEMP", "TRI_TEMP"}
 class PlannerParams:
     """Réglages de l'optimiseur v2. Stockés dans `parameters` sous la clé
     `shadow.<nom>` ; modifiables depuis l'écran Shadow. / v2 optimizer knobs."""
-    # Cycle et cahier des charges (Dominic, 10/12) : commande le jour A (date de
-    # répartition, volumes sur base vers 13:30), préparation à partir du jour B à
-    # l'ouverture de la base, livraison au plus tard le jour C = A + 2 avant
-    # 06:00 (SAS) / 09:00 (sans SAS).
-    deadline_day_offset: int = 2          # C = A + 2
-    sas_deadline: str = "06:00"
-    non_sas_deadline: str = "09:00"
+    # Cahier des charges PAR TEMPÉRATURE (Dominic, 10/12) : commande le jour A
+    # (date de répartition), livraison au plus tard le jour C = A + n avant
+    # l'heure limite (PDV avec SAS / sans SAS). Ce n'est pas un coût : c'est une
+    # règle, mesurée par le KPI de ponctualité PDV.
+    deadline_day_offset_sec: int = 2
+    sas_deadline_sec: str = "06:00"
+    non_sas_deadline_sec: str = "09:00"
+    deadline_day_offset_frais: int = 2
+    sas_deadline_frais: str = "06:00"
+    non_sas_deadline_frais: str = "09:00"
+    deadline_day_offset_gel: int = 2
+    sas_deadline_gel: str = "06:00"
+    non_sas_deadline_gel: str = "09:00"
+    # ── Réglages PAR BASE (clé shadow.base.<id>.<nom>, sinon valeur commune) ──
     # Début de préparation : jour A + n à HH:MM (1 = jour B ; 0 = avance de phase)
     prep_start_day_offset: int = 1
     prep_start_time: str = "05:00"
@@ -73,18 +80,18 @@ class PlannerParams:
     semi_preloaded: bool = True
     default_dock_minutes: int = 15
     default_unload_per_eqp_minutes: float = 2.0
-    # Moyens : rotations, durée d'une tournée, journée du chauffeur
+    # Réglementation (temps de travail) : rotations, durée d'une tournée, journée
     max_trips: int = 3                    # l'amplitude et le plan décident : souvent 1-2, parfois 3
     max_trip_minutes: int = 600           # règle des 10 h de l'ordonnancement
     normal_work_minutes: int = 540        # au-delà : heures supplémentaires
     max_amplitude_minutes: int = 780      # amplitude légale maximale (13 h)
+    # Coûts
     overtime_cost_per_hour: float = 45.0
     # Objectif : cost (coût minimum) | vehicles (moins de moyens) | punctuality (au plus tôt)
+    # Les « poids » ne sont pas des pénalités facturées : ils orientent le calcul.
     objective: str = "cost"
-    vehicle_penalty: float = 2000.0       # € par moyen supplémentaire (objectif « vehicles »)
-    early_cost_per_hour: float = 30.0     # € par heure de livraison après le plus tôt possible
-    late_cost_per_minute: float = 50.0    # € par minute au-delà de l'échéance (CDC)
-    late_tolerance_minutes: int = 240     # au-delà : refus (le PDV est signalé « non livrable »)
+    vehicle_penalty: float = 2000.0       # poids par moyen supplémentaire (objectif « vehicles »)
+    early_cost_per_hour: float = 30.0     # poids par heure après le plus tôt possible (« au plus tôt »)
     # Parc propre (chauffeurs base) : désactivé tant que ses coûts ne sont pas validés
     include_own_fleet: bool = False
     own_cost_per_km: float = 0.9
@@ -95,8 +102,28 @@ class PlannerParams:
     # Tolérance du respect du plan de tour (KPI), en minutes
     plan_tolerance_minutes: int = 30
 
+    # Retard au cahier des charges : PAS une pénalité (Dominic : « chez nous il
+    # n'y a pas de pénalité »). Le calcul le traite comme une règle quasi stricte
+    # (poids interne très élevé) ; s'il est vraiment impossible, la livraison est
+    # signalée en retard dans le KPI, jusqu'à late_tolerance_minutes, sinon non
+    # livrable. / Lateness is a rule, not a cost: huge internal weight.
+    late_cost_per_minute = 1000.0
+    late_tolerance_minutes = 240
+
     def to_dict(self) -> dict:
         return asdict(self)
+
+    def cdc(self, temp: str) -> tuple[int, str, str]:
+        """(jour C = A + n, heure limite avec SAS, sans SAS) pour une température."""
+        t = (temp or "SEC").lower()
+        if t not in ("sec", "frais", "gel"):
+            t = "sec"
+        return (getattr(self, f"deadline_day_offset_{t}"), getattr(self, f"sas_deadline_{t}"),
+                getattr(self, f"non_sas_deadline_{t}"))
+
+    @property
+    def max_deadline_offset(self) -> int:
+        return max(self.deadline_day_offset_sec, self.deadline_day_offset_frais, self.deadline_day_offset_gel)
 
     def driver_prep(self, r: "Resource", eqp: float) -> int:
         """Minutes du chauffeur à la base avant le départ / Driver time before departure."""
@@ -123,38 +150,83 @@ def _coerce(value: str, default):
     return str(value)
 
 
-async def load_params(db: AsyncSession, overrides: dict | None = None) -> PlannerParams:
-    """Paramètres enregistrés (clé `shadow.*`), puis surcharges ponctuelles."""
+BASE_KEYS = ("prep_start_day_offset", "prep_start_time", "release_offset_minutes",
+             "base_dock_minutes", "loading_eqc_per_hour", "semi_preloaded")
+BASE_PREFIX = f"{PARAM_PREFIX}base."
+FIELDS = PlannerParams.__dataclass_fields__
+
+
+async def load_params(db: AsyncSession, overrides: dict | None = None, base_id: int | None = None) -> PlannerParams:
+    """Paramètres enregistrés (clé `shadow.*`), puis ceux de la base
+    (`shadow.base.<id>.*`), puis surcharges ponctuelles."""
     p = PlannerParams()
     rows = (await db.execute(select(Parameter).where(Parameter.key.like(f"{PARAM_PREFIX}%")))).scalars().all()
+    scoped = []
     for r in rows:
         name = r.key[len(PARAM_PREFIX):]
-        if hasattr(p, name):
+        if name.startswith("base."):
+            scoped.append(r)
+            continue
+        if name in FIELDS:
             try:
                 setattr(p, name, _coerce(r.value, getattr(PlannerParams, name)))
             except (TypeError, ValueError):
                 log.warning("Paramètre shadow illisible : %s=%s", r.key, r.value)
+    if base_id is not None:
+        for r in scoped:
+            parts = r.key[len(PARAM_PREFIX):].split(".", 2)
+            if len(parts) == 3 and parts[1] == str(base_id) and parts[2] in BASE_KEYS:
+                try:
+                    setattr(p, parts[2], _coerce(r.value, getattr(PlannerParams, parts[2])))
+                except (TypeError, ValueError):
+                    log.warning("Paramètre shadow illisible : %s=%s", r.key, r.value)
     for name, value in (overrides or {}).items():
-        if hasattr(p, name) and value is not None:
+        if name in FIELDS and value is not None:
             setattr(p, name, _coerce(value, getattr(PlannerParams, name)))
     return p
 
 
-async def save_params(db: AsyncSession, values: dict) -> PlannerParams:
-    for name, value in values.items():
-        if not hasattr(PlannerParams, name):
-            continue
-        default = getattr(PlannerParams, name)
-        v = _coerce(value, default)
-        key = f"{PARAM_PREFIX}{name}"
-        row = (await db.execute(select(Parameter).where(Parameter.key == key))).scalar_one_or_none()
-        vtype = "bool" if isinstance(default, bool) else "int" if isinstance(default, int) else "float" if isinstance(default, float) else "string"
-        if row:
-            row.value = str(v)
-        else:
-            db.add(Parameter(key=key, value=str(v), value_type=vtype))
+async def _upsert(db: AsyncSession, key: str, name: str, value) -> None:
+    default = getattr(PlannerParams, name)
+    v = _coerce(value, default)
+    row = (await db.execute(select(Parameter).where(Parameter.key == key))).scalar_one_or_none()
+    vtype = ("bool" if isinstance(default, bool) else "int" if isinstance(default, int)
+             else "float" if isinstance(default, float) else "string")
+    if row:
+        row.value = str(v)
+    else:
+        db.add(Parameter(key=key, value=str(v), value_type=vtype))
+
+
+async def save_params(db: AsyncSession, values: dict, base_values: dict | None = None) -> PlannerParams:
+    """values : réglages communs ; base_values : {base_id: {nom: valeur}} (vide = revenir au commun)."""
+    for name, value in (values or {}).items():
+        if name in FIELDS:
+            await _upsert(db, f"{PARAM_PREFIX}{name}", name, value)
+    for bid, vals in (base_values or {}).items():
+        for name, value in (vals or {}).items():
+            if name not in BASE_KEYS:
+                continue
+            key = f"{BASE_PREFIX}{int(bid)}.{name}"
+            if value is None or value == "":
+                row = (await db.execute(select(Parameter).where(Parameter.key == key))).scalar_one_or_none()
+                if row:
+                    await db.delete(row)
+            else:
+                await _upsert(db, key, name, value)
     await db.flush()
     return await load_params(db)
+
+
+async def base_overrides(db: AsyncSession) -> dict[int, dict]:
+    """Réglages propres à chaque base / Per-base overrides."""
+    out: dict[int, dict] = {}
+    rows = (await db.execute(select(Parameter).where(Parameter.key.like(f"{BASE_PREFIX}%")))).scalars().all()
+    for r in rows:
+        parts = r.key[len(PARAM_PREFIX):].split(".", 2)
+        if len(parts) == 3 and parts[1].isdigit() and parts[2] in BASE_KEYS:
+            out.setdefault(int(parts[1]), {})[parts[2]] = _coerce(r.value, getattr(PlannerParams, parts[2]))
+    return out
 
 
 # ── Temps / Time helpers ─────────────────────────────────────────────────
@@ -204,6 +276,9 @@ class Load:
     domain: list[tuple[int, int]] = field(default_factory=list)   # créneaux autorisés
     early_priority: bool = False
     notes: list[str] = field(default_factory=list)
+    # Mise en avant (MEAV) : échéance propre, le samedi précédant la semaine de
+    # promo à 23:59 (même règle que le KPI de ponctualité). / Promo deadline.
+    meav_deadline: int | None = None
 
 
 @dataclass
@@ -315,6 +390,38 @@ def resource_accepts(r: Resource, pdv: PDV | None, temp: str) -> bool:
     return True
 
 
+def cdc_deadline(p: PlannerParams, dispatch_date: str, temp: str, sas: bool,
+                 activity_type: str | None = None, promo_start_date: str | None = None) -> str | None:
+    """Échéance du cahier des charges « YYYY-MM-DD HH:MM » — partagée par
+    l'optimiseur et le KPI de ponctualité PDV. SUIVI : jour C = A + n de la
+    température, heure limite SAS / sans SAS ; MEAV : samedi avant la semaine
+    de promo, 23:59."""
+    act = (activity_type or "").strip().upper() or "SUIVI"
+    if act == "MEAV":
+        if not promo_start_date:
+            return None
+        try:
+            ps = _date.fromisoformat(promo_start_date)
+        except ValueError:
+            return None
+        sat = ps - timedelta(days=ps.weekday()) - timedelta(days=2)
+        return f"{sat.isoformat()} 23:59"
+    if act != "SUIVI" or not dispatch_date:
+        return None
+    off, sas_dl, non_sas_dl = p.cdc(temp)
+    return f"{shift_day(dispatch_date, off)} {sas_dl if sas else non_sas_dl}"
+
+
+def meav_deadline_abs(dispatch_date: str, activity_type: str | None, promo_start_date: str | None) -> int | None:
+    if (activity_type or "").strip().upper() != "MEAV" or not promo_start_date:
+        return None
+    lab = cdc_deadline(PlannerParams(), dispatch_date, "SEC", False, "MEAV", promo_start_date)
+    if not lab:
+        return None
+    d, t = lab.split(" ")
+    return day_offset(dispatch_date, d) + (hm(t) or 0)
+
+
 def _service_minutes(pdv: PDV | None, eqp: float, p: PlannerParams) -> int:
     dock = (pdv.dock_time_minutes if pdv and pdv.dock_time_minutes else p.default_dock_minutes)
     unload = (pdv.unload_time_per_eqp_minutes if pdv and pdv.unload_time_per_eqp_minutes else p.default_unload_per_eqp_minutes)
@@ -325,8 +432,9 @@ def _domain_for(load: Load, pdv: PDV | None, consignes: list[PdvConsigne], B: st
     """Créneaux autorisés (minutes absolues) : fenêtres PDV jour par jour,
     consignes « uniquement » / « interdit », échéance et tolérance. Calcule aussi
     l'échéance CDC (repoussée par une consigne LATE_OK)."""
-    C = shift_day(B, p.deadline_day_offset)
-    deadline_hm = hm(p.sas_deadline if has_sas(pdv, load.temp) else p.non_sas_deadline) or 0
+    off, sas_dl, non_sas_dl = p.cdc(load.temp)
+    C = shift_day(B, off)
+    deadline_hm = hm(sas_dl if has_sas(pdv, load.temp) else non_sas_dl) or 0
     deadline = day_offset(B, C) + deadline_hm
     for c in consignes:
         if c.kind == ConsigneKind.LATE_OK and consigne_applies(c, C, load.temp) and hm(c.time_end) is not None:
@@ -337,12 +445,15 @@ def _domain_for(load: Load, pdv: PDV | None, consignes: list[PdvConsigne], B: st
         if c.kind == ConsigneKind.EARLY_PRIORITY and consigne_applies(c, C, load.temp):
             load.early_priority = True
             load.notes.append("Au plus tôt (consigne)")
+    if load.meav_deadline is not None:
+        deadline = load.meav_deadline
+        load.notes.append("Mise en avant : échéance le samedi avant la promo, 23:59")
     load.deadline = deadline
     load.hard_end = deadline + p.late_tolerance_minutes
 
     intervals: list[tuple[int, int]] = []
     ws, we = pdv_window(pdv, load.temp)
-    days = [B] + [shift_day(B, i) for i in range(1, p.deadline_day_offset + 2)]
+    days = [B] + [shift_day(B, i) for i in range(1, off + 2)]
     for d in days:
         off = day_offset(B, d)
         only = [c for c in consignes if c.kind == ConsigneKind.ONLY_WINDOW and consigne_applies(c, d, load.temp)
@@ -439,9 +550,11 @@ async def build_context(
                 release = max(release, day_offset(dispatch_date, d) + (hm(t) or 0))
             except ValueError:
                 pass
-        k = (v["pdv_id"], temp, release)
+        meav = meav_deadline_abs(dispatch_date, v.get("activity_type"), v.get("promo_start_date"))
+        k = (v["pdv_id"], temp, release, meav)
         if k not in agg:
-            agg[k] = Load(key=f"{v['pdv_id']}-{temp}-{release}", pdv_id=v["pdv_id"], temp=temp, eqp=0.0, release=release)
+            agg[k] = Load(key=f"{v['pdv_id']}-{temp}-{release}" + ("-MEAV" if meav is not None else ""),
+                          pdv_id=v["pdv_id"], temp=temp, eqp=0.0, release=release, meav_deadline=meav)
         agg[k].eqp += eqp
         if v.get("volume_id"):
             agg[k].volume_ids.append(v["volume_id"])
@@ -491,7 +604,8 @@ async def build_context(
         for i, ch in enumerate(chunks):
             eqp = sum(x[1] for x in ch) if ld.volumes else ld.eqp
             piece = Load(key=ld.key if len(chunks) == 1 else f"{ld.key}#{i + 1}", pdv_id=ld.pdv_id, temp=ld.temp,
-                         eqp=round(eqp, 2), release=ld.release, volume_ids=[x[0] for x in ch], volumes=list(ch))
+                         eqp=round(eqp, 2), release=ld.release, volume_ids=[x[0] for x in ch], volumes=list(ch),
+                         meav_deadline=ld.meav_deadline)
             piece.notes = list(ld.notes)
             piece.service = _service_minutes(pdv, piece.eqp, p)
             _domain_for(piece, pdv, consignes.get(ld.pdv_id, []), dispatch_date, p)

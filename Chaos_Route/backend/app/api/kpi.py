@@ -22,13 +22,23 @@ from app.api.deps import require_permission, get_user_region_ids
 router = APIRouter()
 
 
-def _compute_deadline(volume: Volume, pdv: PDV, fallback_date: str | None = None) -> datetime | None:
+def _compute_deadline(volume: Volume, pdv: PDV, fallback_date: str | None = None, params=None) -> datetime | None:
     """Calculer la deadline d'un volume / Compute volume deadline.
 
     SUIVI : dispatch_date + 2j, 06h si SAS correspondant, 09h sinon.
     MEAV  : samedi précédant la semaine de promo_start_date, 23h59.
     Fallback : activity_type vide → SUIVI, dispatch_date vide → tour.date.
     """
+    # Depuis le 10/12 : le cahier des charges est réglable PAR TEMPÉRATURE (écran
+    # Aide à la décision > Paramètres) et partagé avec l'optimiseur.
+    if params is not None:
+        from app.services.planning_model import cdc_deadline, has_sas
+        temp_ = (volume.temperature_class.value if hasattr(volume.temperature_class, "value")
+                 else str(volume.temperature_class or "SEC")).upper()
+        lab = cdc_deadline(params, volume.dispatch_date or fallback_date, temp_, has_sas(pdv, temp_),
+                           volume.activity_type, volume.promo_start_date)
+        return datetime.strptime(lab, "%Y-%m-%d %H:%M") if lab else None
+
     act = (volume.activity_type or "").strip().upper()
 
     # Fallback : si pas d'activité, traiter comme SUIVI / Default to SUIVI
@@ -128,6 +138,8 @@ async def get_punctuality_kpi(
 
     result = await db.execute(tour_query)
     tours = result.scalars().all()
+    from app.services.planning_model import load_params
+    cdc_params = await load_params(db)
 
     if not tours:
         return {
@@ -233,7 +245,7 @@ async def get_punctuality_kpi(
         # Fallback date = tour.date pour les volumes sans dispatch_date
         fallback_date = tour.date
         for v in vols:
-            dl = _compute_deadline(v, pdv, fallback_date=fallback_date)
+            dl = _compute_deadline(v, pdv, fallback_date=fallback_date, params=cdc_params)
             if dl is not None:
                 if strictest_deadline is None or dl < strictest_deadline:
                     strictest_deadline = dl

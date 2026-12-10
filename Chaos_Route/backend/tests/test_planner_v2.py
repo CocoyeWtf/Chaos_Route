@@ -335,3 +335,33 @@ async def test_rapport_pdf_du_jour(client, db_session, test_region, site):
     assert runs == 2
     lst = (await client.get("/api/aide-decision/shadow/reports", params={"date_from": B, "date_to": B})).json()
     assert len([x for x in lst if x["base_id"] == base_id]) == 2
+
+
+@pytest.mark.asyncio
+async def test_parametres_cdc_par_temperature_et_bloc_par_base(client, db_session, site):
+    """Dominic (10/12) : « pour la partie cahier des charges il faut prévoir frais
+    sec gel ; base : un bloc par base ; pas de pénalité »."""
+    from app.services.planning_model import load_params
+
+    base, _pdvs = site
+    base_id = base.id
+    r = await client.put("/api/aide-decision/params", json={
+        "values": {"deadline_day_offset_gel": 1, "non_sas_deadline_frais": "08:00"},
+        "bases": {str(base_id): {"prep_start_time": "06:00", "semi_preloaded": False}},
+    })
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["values"]["deadline_day_offset_gel"] == 1
+    assert data["bases"][str(base_id)]["prep_start_time"] == "06:00"
+    assert "late_cost_per_minute" not in data["values"]          # plus de « pénalité » réglable
+    p_base = await load_params(db_session, base_id=base_id)
+    p_common = await load_params(db_session)
+    assert p_base.prep_start_time == "06:00" and p_base.semi_preloaded is False
+    assert p_common.prep_start_time == "05:00"
+    assert p_base.cdc("GEL")[0] == 1 and p_base.cdc("FRAIS")[2] == "08:00" and p_base.cdc("SEC") == (2, "06:00", "09:00")
+    # Retour au réglage commun pour la base, puis remise à zéro des réglages communs
+    await client.put("/api/aide-decision/params", json={
+        "values": {"deadline_day_offset_gel": 2, "non_sas_deadline_frais": "09:00"},
+        "bases": {str(base_id): {"prep_start_time": "", "semi_preloaded": ""}},
+    })
+    assert (await load_params(db_session, base_id=base_id)).prep_start_time == "05:00"

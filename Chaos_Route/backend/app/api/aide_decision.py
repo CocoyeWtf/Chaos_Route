@@ -20,7 +20,7 @@ from app.database import get_db
 from app.models.shadow import GAP_REASONS, ShadowGapNote, ShadowReport, ShadowRun, ShadowSnapshot
 from app.models.user import User
 from app.services import shadow_service
-from app.services.planning_model import PlannerParams, load_params, save_params
+from app.services.planning_model import BASE_KEYS, PlannerParams, base_overrides, load_params, save_params
 
 router = APIRouter()
 
@@ -34,14 +34,19 @@ def _who(user: User) -> str:
 @router.get("/params")
 async def get_params(db: AsyncSession = Depends(get_db),
                      user: User = Depends(require_permission("aide-decision", "read"))):
-    return {"values": (await load_params(db)).to_dict(), "defaults": PlannerParams().to_dict()}
+    """Réglages communs, réglages propres à chaque base, valeurs par défaut."""
+    return {"values": (await load_params(db)).to_dict(), "defaults": PlannerParams().to_dict(),
+            "bases": {str(k): v for k, v in (await base_overrides(db)).items()}, "base_keys": list(BASE_KEYS)}
 
 
 @router.put("/params")
-async def put_params(values: dict, db: AsyncSession = Depends(get_db),
+async def put_params(body: dict, db: AsyncSession = Depends(get_db),
                      user: User = Depends(require_permission("aide-decision", "update"))):
-    p = await save_params(db, values)
-    return {"values": p.to_dict(), "defaults": PlannerParams().to_dict()}
+    """Corps : {values: {…communs}, bases: {base_id: {…}}} (une valeur vide d'une
+    base la ramène au réglage commun)."""
+    values = body.get("values", {k: v for k, v in body.items() if k != "bases"})
+    await save_params(db, values, body.get("bases"))
+    return await get_params(db=db, user=user)
 
 
 # ── Simulation à la demande (volumes non affectés) / On-demand simulation ──
@@ -57,7 +62,7 @@ class SimulateRequest(BaseModel):
 @router.post("/simulate")
 async def simulate(data: SimulateRequest, db: AsyncSession = Depends(get_db),
                    user: User = Depends(require_permission("aide-decision", "read"))):
-    params = await load_params(db, data.overrides)
+    params = await load_params(db, data.overrides, data.base_id)
     vols = await shadow_service.live_volumes(db, data.dispatch_date, data.base_id)
     if data.only_unassigned:
         from app.models.volume import Volume

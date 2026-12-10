@@ -60,6 +60,7 @@ async def live_volumes(db: AsyncSession, dispatch_date: str, base_id: int) -> li
             "temperature_class": v.temperature_class.value if hasattr(v.temperature_class, "value") else v.temperature_class,
             "eqp_count": float(v.eqp_count or 0), "weight_kg": float(v.weight_kg or 0),
             "nb_colis": v.nb_colis or 0, "dispatch_time": v.dispatch_time, "preparation_end": v.preparation_end,
+            "activity_type": v.activity_type, "promo_start_date": v.promo_start_date,
         }
         if v.split_group_id:
             g = groups.get(v.split_group_id)
@@ -118,7 +119,7 @@ async def plan_volumes(db: AsyncSession, dispatch_date: str, base_id: int, volum
 
 async def run_snapshot(db: AsyncSession, snap: ShadowSnapshot, overrides: dict | None = None,
                        user_name: str | None = None) -> ShadowRun:
-    params = await load_params(db, overrides)
+    params = await load_params(db, overrides, snap.base_id)
     run = ShadowRun(snapshot_id=snap.id, dispatch_date=snap.dispatch_date, base_id=snap.base_id,
                     status="RUNNING", params_json=json.dumps(params.to_dict()), created_by=user_name)
     if snap.tenant_id is not None:

@@ -538,6 +538,58 @@ async def _check_vehicle_type_compatibility(
     return violations
 
 
+def _can_force_vehicle(user: User) -> bool:
+    """#43 (solution b) — Droit « forcer un moyen de transport non adapté ».
+    Superadmin compris. / Holder of vehicle-override:update (or superadmin)."""
+    if user.is_superadmin:
+        return True
+    return any(
+        p.resource == "vehicle-override" and p.action == "update"
+        for role in user.roles for p in role.permissions
+    )
+
+
+def _vt_value(vt) -> str | None:
+    return vt.value if (vt is not None and hasattr(vt, "value")) else vt
+
+
+def _gabarit_mismatch(contract, tour_vehicle_type) -> list[str]:
+    """#132 — Le moyen ne correspond pas au gabarit prévu pour la tournée.
+
+    Gaetan : « je place le porteur Mauffrey (504) sur un tour en semi courte
+    obligatoire. Ne devrait pas être possible. » Les PDV acceptaient le
+    porteur ; c'est la tournée, construite pour une semi (42 ou 54 EQC), qui
+    ne tient pas dans un porteur. Un contrat sans type (traction seule) ne
+    dit rien de la caisse : pas de contrôle. / The contract's vehicle type
+    does not match the tour's planned vehicle type.
+    """
+    tour_vt = _vt_value(tour_vehicle_type)
+    types = contract_vehicle_types(contract)
+    if not tour_vt or not types or tour_vt in types:
+        return []
+    return [f"GABARIT:tournée prévue en {tour_vt}, le moyen {getattr(contract, 'code', '')} est un {', '.join(sorted(types))}"]
+
+
+async def _vehicle_violations_or_force(
+    db: AsyncSession, tour_id: int | None, violations: list[str],
+    force_vehicle: bool, user: User,
+) -> None:
+    """#43 (b) — Refus 422 VEHICLE_TYPE, sauf forçage par un titulaire du droit
+    `vehicle-override:update` (tracé dans l'historique). / Refuse unless forced
+    by a holder of the override permission; the override is audited."""
+    if not violations:
+        return
+    if not force_vehicle:
+        raise HTTPException(status_code=422, detail=f"VEHICLE_TYPE:{' | '.join(violations)}")
+    if not _can_force_vehicle(user):
+        raise HTTPException(
+            status_code=403,
+            detail="Moyen de transport non adapté : le droit « Forcer un moyen de transport non adapté » est nécessaire.",
+        )
+    if tour_id is not None:
+        await _log_audit(db, "tour", tour_id, "FORCE_VEHICLE", user, {"violations": violations})
+
+
 async def _check_dock_tailgate_compatibility(
     db: AsyncSession, stops_data: list[dict], contract: Contract
 ) -> list[str]:
@@ -2092,7 +2144,7 @@ async def create_navette(
                         delivery_date=data.date,
                         return_base_id=None if data.round_trip else data.destination_base_id,
                     ),
-                    force=True, allow_overlap=True, db=db, user=user,
+                    force=True, allow_overlap=True, force_vehicle=False, db=db, user=user,
                 )
                 planifiee = True
             except HTTPException as exc:
@@ -3012,6 +3064,7 @@ async def create_tour(
 async def update_tour(
     tour_id: int,
     data: TourUpdate,
+    force_vehicle: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_permission("tour-planning", "update")),
 ):
@@ -3019,6 +3072,28 @@ async def update_tour(
     if not tour:
         raise HTTPException(status_code=404, detail="Tour not found")
     changes = data.model_dump(exclude_unset=True)
+
+    # #133 — Changer le gabarit d'une tournée sans la déconstruire (semi 54 →
+    # porteur, depuis l'ordonnancement ou la feuille de travail). Mêmes
+    # contrôles qu'à la planification : la fiche PDV, et le moyen déjà
+    # affecté. Forçable avec le droit vehicle-override (#43). /
+    # Change the tour's vehicle type in place, with the scheduling checks.
+    new_vt = changes.get("vehicle_type")
+    if new_vt and new_vt != _vt_value(tour.vehicle_type):
+        if tour.status not in (TourStatus.DRAFT, TourStatus.VALIDATED) or tour.barrier_exit_time:
+            raise HTTPException(status_code=409, detail="Tournée partie : gabarit non modifiable.")
+        stops = (await db.execute(
+            select(TourStop).where(TourStop.tour_id == tour.id).order_by(TourStop.sequence_order)
+        )).scalars().all()
+        stops_data = [{"pdv_id": s.pdv_id, "sequence_order": s.sequence_order, "eqp_count": s.eqp_count} for s in stops]
+        violations = await _check_vehicle_type_compatibility(
+            db, stops_data, SimpleNamespace(vehicle_type=new_vt, short_semi_available=None), new_vt,  # type: ignore[arg-type]
+        )
+        if tour.contract_id:
+            contract = await db.get(Contract, tour.contract_id)
+            if contract:
+                violations += _gabarit_mismatch(contract, new_vt)
+        await _vehicle_violations_or_force(db, tour.id, violations, force_vehicle, user)
     for key, value in changes.items():
         setattr(tour, key, value)
 
@@ -3045,6 +3120,8 @@ async def schedule_tour(
     # fenêtres de livraison ni la limite des 10 h. / Overlap becomes a
     # confirmable warning, separate from `force`.
     allow_overlap: bool = Query(default=False),
+    # #43 (b) : passer outre un moyen non adapté (droit vehicle-override).
+    force_vehicle: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_permission("tour-planning", "update")),
 ):
@@ -3271,8 +3348,9 @@ async def schedule_tour(
             vt_violations = await _check_vehicle_type_compatibility(
                 db, stops_data, vehicle_props, tour.vehicle_type,  # type: ignore[arg-type]
             )
-            if vt_violations:
-                raise HTTPException(status_code=422, detail=f"VEHICLE_TYPE:{' | '.join(vt_violations)}")
+            if contract:
+                vt_violations += _gabarit_mismatch(contract, tour.vehicle_type)
+            await _vehicle_violations_or_force(db, tour.id, vt_violations, force_vehicle, user)
 
     # ── Calcul km et sauvegarde / Km calculation and save ────────────────────
     total_km = sum(s.get("distance_from_previous_km", 0) for s in enriched_stops)
@@ -3646,6 +3724,7 @@ async def reassign_tour(
     tour_id: int,
     data: TourReassign,
     allow_overlap: bool = Query(default=False),
+    force_vehicle: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_any_permission(("tour-planning", "update"), ("operations", "update"))),
 ):
@@ -3689,7 +3768,7 @@ async def reassign_tour(
     )
     before = {"contract_id": tour.contract_id, "tractor_id": tour.tractor_id, "driver_name": tour.driver_name}
     old_contract_id, tour_date = tour.contract_id, tour.date
-    result = await schedule_tour(tour_id, sched, force=True, allow_overlap=allow_overlap, db=db, user=user)
+    result = await schedule_tour(tour_id, sched, force=True, allow_overlap=allow_overlap, force_vehicle=force_vehicle, db=db, user=user)
     # Un nom saisi pour l'ancien moyen ne doit pas survivre au changement
     # (`schedule_tour` ne l'efface jamais). / Don't keep the previous driver name.
     if not data.driver_name and result.driver_name:
@@ -4759,6 +4838,141 @@ async def add_tour_stop(
 
     await db.refresh(tour, ["stops"])
     return tour
+
+
+class MoveStopRequest(BaseModel):
+    """#135 — Déplacer un PDV dans sa tournée ou vers une autre (feuille de travail)."""
+    stop_id: int
+    target_tour_id: int
+    # Rang de livraison voulu dans la tournée cible (1 = premier). None = en dernier.
+    position: int | None = Field(default=None, ge=1)
+
+
+async def _km_without_schedule(db: AsyncSession, tour: Tour) -> None:
+    """Kilométrage d'une tournée pas encore ordonnancée, après un changement
+    d'arrêts : les distances ne dépendent pas de l'heure (cf. #89). / Km of an
+    unscheduled tour after its stops changed."""
+    stops_data = [
+        {"pdv_id": s.pdv_id, "sequence_order": s.sequence_order, "eqp_count": float(s.eqp_count)}
+        for s in sorted(tour.stops, key=lambda s: s.sequence_order)
+    ]
+    if not stops_data:
+        return
+    enriched, _, _ = await calculate_tour_times(
+        "00:00", stops_data, tour.base_id, db, tour.return_base_id,
+        tour.final_pickup_supplier_id, tour.final_pickup_duration_minutes,
+    )
+    km = sum(float(e.get("distance_from_previous_km") or 0) for e in enriched)
+    km += await _km_after_last_stop(
+        db, enriched[-1]["pdv_id"], tour.base_id, tour.return_base_id, tour.final_pickup_supplier_id,
+    )
+    tour.total_km = round(km, 2)
+
+
+@router.post("/move-stop")
+async def move_stop(
+    data: MoveStopRequest,
+    force_vehicle: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission("tour-planning", "update")),
+):
+    """Glisser un PDV d'une tournée à l'autre, ou le permuter dans sa tournée (#135).
+
+    Gaetan (08/12) : « il faudrait que les pdv soient interchangeables dans une
+    même tournée ainsi que permutables dans des tournées différentes en faisant
+    des glisser/déposer d'un tour à l'autre ».
+
+    - Le PDV part AVEC ses volumes (ceux de l'arrêt, ou à défaut ceux du PDV
+      dans la tournée d'origine) : une tournée ne garde jamais un arrêt sans
+      marchandise, ni une marchandise sans arrêt.
+    - Un camion ne charge que sur un site (#84) : même base de départ exigée.
+    - La tournée d'origine garde au moins un PDV (sinon, la supprimer).
+    - Gabarit refusé par le PDV dans la tournée cible : même règle qu'à la
+      planification, forçable avec le droit vehicle-override (#43).
+    - Les deux tournées sont recalculées (horaires, km, coût si ordonnancées ;
+      EQC et km sinon). Rien n'est déplacé après le top départ.
+    """
+    stop = await db.get(TourStop, data.stop_id)
+    if not stop:
+        raise HTTPException(404, "Arrêt introuvable")
+    src = await db.get(Tour, stop.tour_id, options=[selectinload(Tour.stops)])
+    dst = src if data.target_tour_id == stop.tour_id else await db.get(
+        Tour, data.target_tour_id, options=[selectinload(Tour.stops)])
+    if not src or not dst:
+        raise HTTPException(404, "Tournée introuvable")
+    for t in {src.id: src, dst.id: dst}.values():
+        if t.departure_signal_time or t.barrier_exit_time:
+            raise HTTPException(409, f"{t.code} : top départ donné, PDV non déplaçables.")
+        if t.status not in (TourStatus.DRAFT, TourStatus.VALIDATED):
+            raise HTTPException(409, f"{t.code} : tournée en cours, PDV non déplaçables.")
+    pdv = await db.get(PDV, stop.pdv_id)
+    pdv_code = pdv.code if pdv else str(stop.pdv_id)
+    warnings: list[str] = []
+
+    if dst.id == src.id:
+        # Permutation dans la tournée / Reorder within the tour
+        ordered = [s for s in sorted(src.stops, key=lambda s: s.sequence_order) if s.id != stop.id]
+        pos = min(data.position or len(ordered) + 1, len(ordered) + 1)
+        ordered.insert(pos - 1, stop)
+        for i, s in enumerate(ordered):
+            s.sequence_order = i + 1
+        await db.flush()
+        res = await _recalc_tour_after_stop_change(db, src)
+        if not src.departure_time:
+            await _km_without_schedule(db, src)
+        warnings += res["warnings"]
+        await _log_audit(db, "tour", src.id, "REORDER_STOP", user, {"pdv_code": pdv_code, "position": pos})
+        await db.flush()
+        return {"moved": pdv_code, "from": src.code, "to": dst.code, "warnings": warnings}
+
+    if src.base_id != dst.base_id:
+        raise HTTPException(409, f"{dst.code} part d'une autre base : un camion ne charge que sur un seul site.")
+    if len(src.stops) <= 1:
+        raise HTTPException(422, f"{pdv_code} est le dernier PDV de {src.code} : supprimez plutôt la tournée.")
+
+    stop_data = [{"pdv_id": stop.pdv_id, "sequence_order": 1, "eqp_count": float(stop.eqp_count)}]
+    violations = await _check_vehicle_type_compatibility(
+        db, stop_data, SimpleNamespace(vehicle_type=dst.vehicle_type, short_semi_available=None), dst.vehicle_type,  # type: ignore[arg-type]
+    )
+    await _vehicle_violations_or_force(db, dst.id, violations, force_vehicle, user)
+
+    # Volumes de l'arrêt / Stop's volumes
+    if stop.volume_id is not None:
+        vols = (await db.execute(select(Volume).where(Volume.id == stop.volume_id, Volume.tour_id == src.id))).scalars().all()
+    else:
+        vols = (await db.execute(select(Volume).where(Volume.tour_id == src.id, Volume.pdv_id == stop.pdv_id))).scalars().all()
+    for v in vols:
+        v.tour_id = dst.id
+
+    remaining = [s for s in sorted(src.stops, key=lambda s: s.sequence_order) if s.id != stop.id]
+    for i, s in enumerate(remaining):
+        s.sequence_order = i + 1
+    target = sorted(dst.stops, key=lambda s: s.sequence_order)
+    pos = min(data.position or len(target) + 1, len(target) + 1)
+    stop.tour_id = dst.id
+    target.insert(pos - 1, stop)
+    for i, s in enumerate(target):
+        s.sequence_order = i + 1
+    await db.flush()
+    await db.refresh(src, ["stops"])
+    await db.refresh(dst, ["stops"])
+
+    for t in (src, dst):
+        res = await _recalc_tour_after_stop_change(db, t)
+        if not t.departure_time:
+            await _km_without_schedule(db, t)
+        warnings += [f"{t.code} : {w}" for w in res["warnings"]]
+    if dst.capacity_eqp and float(dst.total_eqp or 0) > float(dst.capacity_eqp):
+        warnings.append(f"{dst.code} : {float(dst.total_eqp):g} EQC pour {dst.capacity_eqp} de capacité.")
+    if src.temperature_type and dst.temperature_type and src.temperature_type != dst.temperature_type:
+        warnings.append(f"{pdv_code} vient d'une tournée {_vt_value(src.temperature_type)} et rejoint une tournée {_vt_value(dst.temperature_type)}.")
+
+    await _log_audit(db, "tour", dst.id, "MOVE_STOP_IN", user, {
+        "pdv_code": pdv_code, "from_tour": src.code, "position": pos, "volume_ids": [v.id for v in vols],
+    })
+    await _log_audit(db, "tour", src.id, "MOVE_STOP_OUT", user, {"pdv_code": pdv_code, "to_tour": dst.code})
+    await db.flush()
+    return {"moved": pdv_code, "from": src.code, "to": dst.code, "warnings": warnings}
 
 
 @router.get("/{tour_id}/manifest", response_model=list[ManifestLineRead])

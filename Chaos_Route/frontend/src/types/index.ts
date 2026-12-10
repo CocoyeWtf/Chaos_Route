@@ -285,7 +285,20 @@ export function driverWorksOn(workDays: string | null | undefined, isoDate: stri
  *  véhicule), le transporteur seulement à défaut de nom de véhicule. Plusieurs
  *  contrats SITTAM se distinguent ainsi d'un coup d'œil. */
 export function contractLabel(c: { code: string; vehicle_name?: string | null; transporter_name: string }): string {
-  return `${c.code} — ${c.vehicle_name || c.transporter_name}`
+  /* #126 (08/12) : listes triées par nom de véhicule → le nom passe devant le
+     code, pour que la liste se lise dans l'ordre et que taper les premières
+     lettres atteigne le véhicule. / Name first, lists are sorted by name. */
+  return `${c.vehicle_name || c.transporter_name} — ${c.code}`
+}
+
+/* #126 — Tri des listes de contrats : ordre alphabétique du nom de véhicule
+   (à défaut le transporteur), puis code. / Sort contracts by vehicle name. */
+export function compareContracts(
+  a: { code: string; vehicle_name?: string | null; transporter_name: string },
+  b: { code: string; vehicle_name?: string | null; transporter_name: string },
+): number {
+  return (a.vehicle_name || a.transporter_name).localeCompare(b.vehicle_name || b.transporter_name, 'fr', { numeric: true, sensitivity: 'base' })
+    || a.code.localeCompare(b.code, 'fr', { numeric: true })
 }
 
 export interface BaseDriver {

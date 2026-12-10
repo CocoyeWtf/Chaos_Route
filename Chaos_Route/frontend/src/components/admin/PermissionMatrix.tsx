@@ -47,6 +47,9 @@ const RESOURCE_GROUPS: ResourceGroup[] = [
       { resource: 'volumes', label: 'Volumes' },
       { resource: 'tour-planning', label: 'Planning tournees' },
       { resource: 'tour-unschedule', label: 'Retirer planification (deplanifier)' },
+      /* #43 (solution b) : passer outre un gabarit refusé par la fiche PDV ou
+         prévu pour la tournée — tracé dans l'historique. */
+      { resource: 'vehicle-override', label: 'Forcer un moyen de transport non adapté' },
       { resource: 'tour-history', label: 'Historique / Synthese transport' },
       { resource: 'aide-decision', label: 'Aide a la decision' },
       { resource: 'surcharges', label: 'Surcharges' },

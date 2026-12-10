@@ -20,21 +20,34 @@
      chauffeur base + tracteur, ou un moyen presté.
    - #130 : les tournées qui ne portent que du Gel sont surlignées en bleu clair.
 
-   Phase 2 (volontairement non construit) :
+   Retours du 08-09/12 :
+   - #131 : un presté glissé s'affiche par son nom de véhicule (« FULL Porteur
+     01 ») dans Chauffeur, son code court (180) dans Trac.
+   - #132 : « Contrôler » signale un moyen non adapté (gabarit prévu pour la
+     tournée, fiche PDV, capacité) ; le serveur le refuse, sauf forçage par le
+     droit « Forcer un moyen de transport non adapté » (#43).
+   - #133 : colonne Gabarit modifiable (semi 54 → porteur…) sans déconstruire.
+   - #135 : les PDV se glissent d'une tournée à l'autre, ou dans la tournée.
+   - #136 : tri par priorité (par défaut) : la feuille se range dans l'ordre des
+     priorités dès qu'on quitte la case.
+   - #138 : choix des colonnes affichées (mémorisé sur le poste).
+   - #134 / #139 : feuille détachable dans une fenêtre à part.
+
+   Encore à faire (non demandé à ce jour) :
    - calendrier de présence hebdomadaire des chauffeurs ;
-   - déplacer des PDV d'une tournée à l'autre ;
-   - glisser une tournée entière pour réordonner la feuille ;
-   - fenêtres détachables ;
    - export Excel de la feuille.
 */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useApi } from '../hooks/useApi'
 import { useAppStore } from '../stores/useAppStore'
 import { useAuthStore } from '../stores/useAuthStore'
 import api from '../services/api'
-import { driverWorksOn } from '../types'
-import type { Tour, BaseLogistics, Contract, PDV, Vehicle, BaseDriver } from '../types'
+import { driverWorksOn, VEHICLE_TYPE_DEFAULTS } from '../types'
+import type { Tour, BaseLogistics, Contract, PDV, Vehicle, BaseDriver, VehicleType } from '../types'
+import VehicleTypeSwitch from '../components/tour/VehicleTypeSwitch'
+import { confirmForceVehicle, vehicleViolationText } from '../utils/vehicleOverride'
 
 /* Journée de référence d'un chauffeur : 12 h / Driver's reference day: 12 h */
 const DAY_MINUTES = 12 * 60
@@ -49,6 +62,48 @@ const UNSCHEDULED_LOOKBACK_DAYS = 7
 
 /* Type MIME du glisser-déposer / Drag & drop payload type */
 const DND_TYPE = 'application/x-chaos-driver'
+/* #135 — glisser un PDV (arrêt) d'une tournée à l'autre / Drag a stop */
+const DND_STOP = 'application/x-chaos-stop'
+
+/* #138 — Colonnes masquables (Chauffeur et H.Dép restent toujours visibles) */
+const OPTIONAL_COLUMNS: [string, string][] = [
+  ['code', 'N° de tournée'],
+  ['prio', 'Prio'],
+  ['repart', 'Répart.'],
+  ['trac', 'Trac'],
+  ['gabarit', 'Gabarit'],
+  ['semi', 'Semi'],
+  ['depart', 'Départ'],
+  ['arrivee', 'Arrivée'],
+  ['pdv', 'PDV / E.P'],
+  ['eqc', 'Eqc'],
+  ['km', 'Km'],
+  ['ttour', 'T.Tour'],
+  ['retour', 'Retour'],
+  ['cout', 'Coût'],
+]
+const LS_HIDDEN_COLS = 'worksheet.hiddenCols'
+const LS_SORT = 'worksheet.sort'
+
+function readLs(key: string): string | null {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+function writeLs(key: string, value: string) {
+  try { localStorage.setItem(key, value) } catch { /* stockage indisponible */ }
+}
+
+/* #132 — Gabarits qu'un contrat peut présenter (cf. contract_vehicle_types
+   côté serveur) / Vehicle types a contract can present */
+function contractTypes(c: Contract): Set<string> {
+  const out = new Set<string>()
+  if (!c.vehicle_type) return out
+  out.add(c.vehicle_type)
+  if (c.vehicle_type === 'SEMI' && c.short_semi_available) out.add('SEMI_COURTE')
+  return out
+}
+function vtLabel(vt: string | null | undefined): string {
+  return vt ? (VEHICLE_TYPE_DEFAULTS[vt as VehicleType]?.label ?? vt) : '—'
+}
 
 /* Modification en attente d'une tournée. Un champ ABSENT = inchangé.
    driver_name null = retirer le chauffeur. / Pending change; absent = unchanged. */
@@ -222,13 +277,32 @@ function isGelOnly(t: Tour): boolean {
   return t.temperature_type === 'GEL'
 }
 
-export default function DriverWorksheet() {
+export default function DriverWorksheet({ detached = false }: { detached?: boolean }) {
   const { selectedRegionId } = useAppStore()
   const canUpdate = useAuthStore((s) => s.hasPermission('tour-planning', 'update'))
+  const canForceVehicle = useAuthStore((s) => s.hasPermission('vehicle-override', 'update'))
+  const [searchParams] = useSearchParams()
 
-  const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().slice(0, 10))
-  const [baseFilter, setBaseFilter] = useState<number | ''>('')
-  const [driverBaseFilter, setDriverBaseFilter] = useState<number | ''>('')
+  const [selectedDate, setSelectedDate] = useState(() => searchParams.get('date') || new Date().toISOString().slice(0, 10))
+  const [baseFilter, setBaseFilter] = useState<number | ''>(() => (searchParams.get('base') ? Number(searchParams.get('base')) : ''))
+  const [driverBaseFilter, setDriverBaseFilter] = useState<number | ''>(() => (searchParams.get('base') ? Number(searchParams.get('base')) : ''))
+  /* #138 — colonnes masquées, mémorisées sur le poste */
+  const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set((readLs(LS_HIDDEN_COLS) ?? '').split(',').filter(Boolean)))
+  const [colMenuOpen, setColMenuOpen] = useState(false)
+  const show = (k: string) => !hiddenCols.has(k)
+  const toggleCol = (k: string) => setHiddenCols((prev) => {
+    const next = new Set(prev)
+    if (next.has(k)) next.delete(k)
+    else next.add(k)
+    writeLs(LS_HIDDEN_COLS, [...next].join(','))
+    return next
+  })
+  /* #136 — tri par priorité (défaut) ou par heure de départ */
+  const [sortMode, setSortMode] = useState<'prio' | 'time'>(() => (readLs(LS_SORT) === 'time' ? 'time' : 'prio'))
+  const changeSort = (m: 'prio' | 'time') => { setSortMode(m); writeLs(LS_SORT, m) }
+  /* #135 — PDV en cours de déplacement / Stop being moved */
+  const [movingStop, setMovingStop] = useState(false)
+  const [stopDrop, setStopDrop] = useState<{ tourId: number; index: number | null } | null>(null)
   const [driverSearch, setDriverSearch] = useState('')
   const [hideNoTimeLeft, setHideNoTimeLeft] = useState(false)
   /* #89 : afficher aussi les chauffeurs / moyens d'autres sites prêtables ici */
@@ -408,17 +482,29 @@ export default function DriverWorksheet() {
     return res
   }, [allTours, estimated, effectiveTime, effectiveTractor, pending, selectedDate])
 
-  /* Tournées affichées, triées par heure de départ puis code /
-     Displayed tours, sorted by departure time then code */
+  /* Tournées affichées. #136 — Gaetan : « une fois un ordre de prio donné
+     sur la feuille de travail, rien ne se passe. Il faudrait que les tournées
+     se mettent dans l'ordre donné dès l'affectation d'un ordre de priorité ».
+     Tri par priorité (saisie en attente comprise ; sans priorité = à la fin),
+     puis heure de départ, puis code. / Sorted by priority, then time, then code. */
   const visibleTours = useMemo(() => {
     const list = baseFilter === '' ? tours : tours.filter((t) => t.base_id === baseFilter)
+    const prioOf = (t: Tour): number => {
+      const p = pending.get(t.id)
+      const v = p?.priority !== undefined ? p.priority : t.priority
+      return v == null ? Number.POSITIVE_INFINITY : Number(v)
+    }
+    const timeOf = (t: Tour) => pending.get(t.id)?.departure_time || t.departure_time || '99:99'
     return [...list].sort((a, b) => {
-      const ta = a.departure_time || '99:99'
-      const tb = b.departure_time || '99:99'
+      if (sortMode === 'prio') {
+        const pa = prioOf(a), pb = prioOf(b)
+        if (pa !== pb) return pa < pb ? -1 : 1
+      }
+      const ta = timeOf(a), tb = timeOf(b)
       if (ta !== tb) return ta < tb ? -1 : 1
       return (a.code || '').localeCompare(b.code || '')
     })
-  }, [tours, baseFilter])
+  }, [tours, baseFilter, sortMode, pending])
 
   const maxStops = useMemo(
     () => visibleTours.reduce((m, t) => Math.max(m, t.stops?.length ?? 0), 0),
@@ -578,9 +664,77 @@ export default function DriverWorksheet() {
       return next
     })
     patchPending(tour, {})
-    if (!tour.departure_time && !pending.get(tour.id)?.departure_time) {
+    const c = contractMap.get(contractId)
+    const pb = c ? gabaritProblems(tour, c) : []
+    if (pb.length > 0) {
+      setFlash({ kind: 'error', text: `⚠ ${tour.code} — moyen non adapté : ${pb.join(' ')}` })
+    } else if (!tour.departure_time && !pending.get(tour.id)?.departure_time) {
       setFlash({ kind: 'error', text: `${tour.code} n'est pas encore ordonnancée : saisissez son heure de départ sur la ligne, puis validez.` })
     }
+  }
+
+  /* --- #135 : déplacer un PDV / Move a stop --- */
+
+  const moveStop = async (stopId: number, targetTourId: number, position: number | null) => {
+    setMovingStop(true)
+    setFlash(null)
+    const call = (fv: boolean) => api.post<{ moved: string; from: string; to: string; warnings: string[] }>(
+      '/tours/move-stop', { stop_id: stopId, target_tour_id: targetTourId, position },
+      { params: fv ? { force_vehicle: true } : undefined },
+    )
+    try {
+      let res
+      try {
+        res = await call(false)
+      } catch (e) {
+        const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+        if (typeof detail !== 'string' || !detail.startsWith('VEHICLE_TYPE:')) throw e
+        const why = vehicleViolationText(detail)
+        if (!canForceVehicle) throw new Error(`${why} — le forcer demande le droit « Forcer un moyen de transport non adapté ».`, { cause: e })
+        if (!confirmForceVehicle(why)) return
+        res = await call(true)
+      }
+      const { moved, from, to, warnings } = res.data
+      setFlash({
+        kind: warnings.length > 0 ? 'error' : 'ok',
+        text: (from === to ? `${moved} déplacé dans ${to}.` : `${moved} déplacé de ${from} vers ${to}.`)
+          + (warnings.length > 0 ? ` ⚠ ${warnings.join(' ; ')}` : ''),
+      })
+      await loadTours()
+    } catch (e) {
+      setFlash({ kind: 'error', text: `Déplacement impossible : ${e instanceof Error && !(e as { response?: unknown }).response ? e.message : apiErrorMessage(e)}` })
+    } finally {
+      setMovingStop(false)
+    }
+  }
+
+  const stopMovable = (t: Tour) => canUpdate && (t.status === 'DRAFT' || t.status === 'VALIDATED')
+    && !t.departure_signal_time && !t.barrier_exit_time
+
+  const onStopDragStart = (e: DragEvent<HTMLElement>, t: Tour, stopId: number, label: string) => {
+    e.stopPropagation()
+    e.dataTransfer.setData(DND_STOP, `${t.id}:${stopId}`)
+    e.dataTransfer.setData('text/plain', label)
+    e.dataTransfer.effectAllowed = 'move'
+  }
+
+  const onStopDragOver = (e: DragEvent<HTMLElement>, t: Tour, index: number | null) => {
+    if (!e.dataTransfer.types.includes(DND_STOP) || !stopMovable(t)) return
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = 'move'
+    if (stopDrop?.tourId !== t.id || stopDrop?.index !== index) setStopDrop({ tourId: t.id, index })
+  }
+
+  const onStopDrop = (e: DragEvent<HTMLElement>, t: Tour, index: number | null) => {
+    const raw = e.dataTransfer.getData(DND_STOP)
+    if (!raw) return
+    e.preventDefault()
+    e.stopPropagation()
+    setStopDrop(null)
+    const [, stopId] = raw.split(':').map(Number)
+    if (!stopId || movingStop) return
+    moveStop(stopId, t.id, index == null ? null : index + 1)
   }
 
   /* --- Glisser-déposer natif / Native drag & drop --- */
@@ -604,6 +758,11 @@ export default function DriverWorksheet() {
   }
 
   const onTourDragOver = (e: DragEvent<HTMLTableRowElement>, tourId: number) => {
+    if (e.dataTransfer.types.includes(DND_STOP)) {
+      const t = tours.find((x) => x.id === tourId)
+      if (t) onStopDragOver(e, t, null)
+      return
+    }
     if (!canUpdate || !e.dataTransfer.types.includes(DND_TYPE)) return
     e.preventDefault()
     e.dataTransfer.dropEffect = 'copy'
@@ -611,6 +770,11 @@ export default function DriverWorksheet() {
   }
 
   const onTourDrop = (e: DragEvent<HTMLTableRowElement>, tourId: number) => {
+    if (e.dataTransfer.types.includes(DND_STOP)) {
+      const t = tours.find((x) => x.id === tourId)
+      if (t) onStopDrop(e, t, null)
+      return
+    }
     e.preventDefault()
     setDropTourId(null)
     const [kind, raw] = e.dataTransfer.getData(DND_TYPE).split(':')
@@ -627,12 +791,14 @@ export default function DriverWorksheet() {
        ordonnancer, ou heure / priorité modifiées ;
      - reassign : PUT /reassign — changement de presté d'une tournée ordonnancée ;
      - erreur   : information manquante, nommée. */
-  type Plan = { schedule: boolean; reassign: boolean; error: string | null }
+  type Plan = { schedule: boolean; reassign: boolean; prioOnly?: boolean; error: string | null }
   const planFor = (t: Tour, p: PendingAssignment): Plan => {
     const time = p.departure_time || t.departure_time
     const changedTime = p.departure_time !== undefined || p.priority !== undefined
     if (!t.departure_time) {
-      const wantsSchedule = !!p.departure_time || !!p.contract_id || p.tractor_id !== undefined || p.priority !== undefined
+      const wantsSchedule = !!p.departure_time || !!p.contract_id || p.tractor_id !== undefined
+      /* #136 : une priorité seule s'enregistre sans ordonnancer la tournée */
+      if (!wantsSchedule && p.priority !== undefined) return { schedule: false, reassign: false, prioOnly: true, error: null }
       if (!wantsSchedule) return { schedule: false, reassign: false, error: null }
       if (!time) return { schedule: false, reassign: false, error: 'Heure de départ à saisir pour ordonnancer cette tournée.' }
       if (!effectiveContract(t) && !effectiveTractor(t)) {
@@ -653,6 +819,29 @@ export default function DriverWorksheet() {
         driver_code_infolog: p.driver_code_infolog ?? null,
       })),
   })
+
+  /* #132 — Ce qui cloche entre un moyen presté et une tournée. Gaetan : « je
+     place le Porteur Mauffrey code 504 sur un tour en semi courte
+     obligatoire. Ne devrait pas être possible. » / Contract vs tour mismatch. */
+  const gabaritProblems = (t: Tour, c: Contract): string[] => {
+    const out: string[] = []
+    const name = `${c.vehicle_name || c.transporter_name} (${c.code})`
+    const types = contractTypes(c)
+    if (t.vehicle_type && types.size > 0 && !types.has(t.vehicle_type)) {
+      out.push(`Tournée prévue en ${vtLabel(t.vehicle_type)} : ${name} est un ${vtLabel(c.vehicle_type)}.`)
+    }
+    const presented = types.size === 0 ? t.vehicle_type : (t.vehicle_type && types.has(t.vehicle_type) ? t.vehicle_type : c.vehicle_type)
+    if (presented) {
+      const refus = (t.stops ?? []).map((st) => pdvMap.get(st.pdv_id))
+        .filter((pdv): pdv is PDV => !!pdv?.allowed_vehicle_types && !pdv.allowed_vehicle_types.split('|').includes(presented))
+        .map((pdv) => pdv.code)
+      if (refus.length > 0) out.push(`${vtLabel(presented)} refusé par la fiche PDV : ${refus.join(', ')}.`)
+    }
+    if (c.capacity_eqp && (t.total_eqp ?? 0) > c.capacity_eqp) {
+      out.push(`${fmtEqc(t.total_eqp ?? 0)} EQC pour ${c.capacity_eqp} de capacité chez ${name}.`)
+    }
+    return out
+  }
 
   /* Rédiger les alertes du serveur + contrôles locaux / Phrase server alerts + local checks */
   const toDisplayAlerts = (res: AssignResponse): DisplayAlert[] => {
@@ -694,6 +883,15 @@ export default function DriverWorksheet() {
         const c = contractMap.get(effectiveContract(t)!)
         out.push({ kind: 'Prestée', tourCode: t.code, text: `Tournée confiée au transporteur${c ? ` ${c.code}` : ''} : vérifier qu’un chauffeur base doit bien y être.` })
       }
+    }
+    /* #132 — Moyen presté non adapté à la tournée : gabarit prévu, fiche PDV,
+       capacité. Le serveur refusera la validation (sauf droit de forçage). */
+    for (const [tourId, p] of pending) {
+      if (!p.contract_id) continue
+      const t = tours.find((x) => x.id === tourId)
+      const c = contractMap.get(p.contract_id)
+      if (!t || !c) continue
+      for (const text of gabaritProblems(t, c)) out.push({ kind: 'Gabarit', tourCode: t.code, text })
     }
     /* #89 — Moyens prestés glissés : même contrat sur deux tournées aux mêmes
        heures, ou contrat indisponible ce jour. Signalé, jamais bloquant. */
@@ -756,23 +954,42 @@ export default function DriverWorksheet() {
       final_pickup_supplier_id: t.final_pickup_supplier_id ?? null,
       final_pickup_duration_minutes: t.final_pickup_duration_minutes ?? null,
     }
-    const call = (force: boolean) => api.put(`/tours/${t.id}/schedule`, body, { params: { allow_overlap: true, ...(force ? { force: true } : {}) } })
-    try {
-      await call(false)
-    } catch (e) {
-      const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
-      if (typeof detail === 'string' && (detail.startsWith('OVER_10H:') || detail.startsWith('DELIVERY_WINDOW:'))) {
-        const msg = detail.startsWith('OVER_10H:')
-          ? `${t.code} : la tournée dépasse 10 h (${detail.replace('OVER_10H:', '')}).`
-          : `${t.code} : fenêtre de livraison non respectée — ${detail.replace('DELIVERY_WINDOW:', '')}.`
-        if (window.confirm(`${msg}\n\nOrdonnancer quand même ?`)) {
-          await call(true)
+    const call = async (force: boolean, forceVehicle = false): Promise<void> => {
+      try {
+        await api.put(`/tours/${t.id}/schedule`, body, {
+          params: { allow_overlap: true, ...(force ? { force: true } : {}), ...(forceVehicle ? { force_vehicle: true } : {}) },
+        })
+      } catch (e) {
+        const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+        if (typeof detail === 'string' && detail.startsWith('VEHICLE_TYPE:') && !forceVehicle) {
+          await withVehicleForce(t, detail, () => call(force, true))
           return
         }
-        throw new Error('non confirmé', { cause: e })
+        if (typeof detail === 'string' && !force && (detail.startsWith('OVER_10H:') || detail.startsWith('DELIVERY_WINDOW:'))) {
+          const msg = detail.startsWith('OVER_10H:')
+            ? `${t.code} : la tournée dépasse 10 h (${detail.replace('OVER_10H:', '')}).`
+            : `${t.code} : fenêtre de livraison non respectée — ${detail.replace('DELIVERY_WINDOW:', '')}.`
+          if (window.confirm(`${msg}\n\nOrdonnancer quand même ?`)) {
+            await call(true, forceVehicle)
+            return
+          }
+          throw new Error('non confirmé', { cause: e })
+        }
+        throw e
       }
-      throw e
     }
+    await call(false)
+  }
+
+  /* #43 (solution b) — Moyen non adapté refusé par le serveur : le titulaire
+     du droit peut forcer après double alerte, les autres sont informés. */
+  const withVehicleForce = async (t: Tour, detail: string, retry: () => Promise<void>): Promise<void> => {
+    const why = vehicleViolationText(detail)
+    if (!canForceVehicle) {
+      throw new Error(`moyen non adapté — ${why.replace(/\n/g, ' ; ')} (forçage : droit « Forcer un moyen de transport non adapté »)`)
+    }
+    if (!confirmForceVehicle(`${t.code}\n${why}`)) throw new Error('forçage non confirmé')
+    await retry()
   }
 
   const handleValidate = async () => {
@@ -794,10 +1011,20 @@ export default function DriverWorksheet() {
         }
         try {
           if (plan.reassign) {
-            await api.put(`/tours/${tourId}/reassign`, { contract_id: p.contract_id }, { params: { allow_overlap: true } })
+            const reassign = (fv: boolean) => api.put(`/tours/${tourId}/reassign`, { contract_id: p.contract_id }, {
+              params: { allow_overlap: true, ...(fv ? { force_vehicle: true } : {}) },
+            })
+            try {
+              await reassign(false)
+            } catch (e) {
+              const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+              if (typeof detail !== 'string' || !detail.startsWith('VEHICLE_TYPE:')) throw e
+              await withVehicleForce(t, detail, async () => { await reassign(true) })
+            }
           }
           if (plan.schedule) await scheduleFromSheet(t, p)
-          if (plan.reassign || plan.schedule) done += 1
+          if (plan.prioOnly) await api.put(`/tours/${tourId}`, { priority: p.priority ?? null })
+          if (plan.reassign || plan.schedule || plan.prioOnly) done += 1
         } catch (e) {
           alerts.push({ kind: 'Refusé', tourCode: t.code, text: apiErrorMessage(e) })
         }
@@ -841,14 +1068,26 @@ export default function DriverWorksheet() {
     position: 'sticky' as const, left, zIndex: 1, minWidth: width, maxWidth: width, width, backgroundColor: bg,
   })
 
+  /* Colonnes figées : N° (masquable, #138), H.Dép, Chauffeur */
+  const wCode = show('code') ? W_CODE : 0
+  const tableMaxHeight = detached ? 'calc(100vh - 130px)' : 'calc(100vh - 220px)'
+
+  /* #134 / #139 — Détacher la feuille dans sa propre fenêtre (comme la carte) */
+  const detach = () => {
+    const theme = document.documentElement.classList.contains('light') ? 'light' : 'dark'
+    const q = new URLSearchParams({ date: selectedDate, theme, ...(baseFilter !== '' ? { base: String(baseFilter) } : {}), ...(selectedRegionId ? { regionId: String(selectedRegionId) } : {}) })
+    window.open(`/driver-worksheet-detached?${q}`, 'chaos-route-worksheet',
+      `width=${screen.availWidth},height=${screen.availHeight},left=0,top=0,menubar=no,toolbar=no,location=no,status=no`)
+  }
+
   return (
-    <div className="flex flex-col gap-3" style={{ color: 'var(--text-primary)' }}>
+    <div className={`flex flex-col gap-3${detached ? ' p-3' : ''}`} style={{ color: 'var(--text-primary)' }}>
       {/* En-tête / Header */}
       <div className="flex items-end justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-2xl font-bold">Feuille de travail</h1>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            Glisser un chauffeur du panneau de droite sur une tournée, saisir l'heure si besoin, contrôler, puis valider.
+            Glisser un chauffeur du panneau de droite sur une tournée, saisir l'heure si besoin, contrôler, puis valider. Les PDV se glissent d'une tournée à l'autre.
             <span className="ml-2 inline-flex items-center gap-1">
               <span className="inline-block w-3 h-3 rounded-sm border" style={{ backgroundColor: GEL_ROW_BG, borderColor: 'var(--border-color)' }} />
               Gel uniquement
@@ -872,10 +1111,50 @@ export default function DriverWorksheet() {
               {bases.map((b) => <option key={b.id} value={b.id}>{b.code} — {b.name}</option>)}
             </select>
           </div>
+          {/* #136 : tri de la feuille */}
+          <div>
+            <label className="block text-xs font-semibold mb-1" style={{ color: 'var(--text-muted)' }}>Tri</label>
+            <select value={sortMode} onChange={(e) => changeSort(e.target.value as 'prio' | 'time')}
+              className="px-3 py-1.5 rounded-lg border text-sm" style={INPUT_STYLE}>
+              <option value="prio">Priorité</option>
+              <option value="time">Heure de départ</option>
+            </select>
+          </div>
+          {/* #138 : colonnes affichées */}
+          <div className="relative">
+            <button onClick={() => setColMenuOpen((o) => !o)} className="px-3 py-1.5 rounded-lg border text-sm hover:opacity-80"
+              style={{ ...INPUT_STYLE, color: 'var(--text-secondary)' }} title="Choisir les colonnes affichées">
+              Colonnes{hiddenCols.size > 0 ? ` (${hiddenCols.size} masquée${hiddenCols.size > 1 ? 's' : ''})` : ''} ▾
+            </button>
+            {colMenuOpen && (
+              <div className="absolute right-0 mt-1 p-2 rounded-lg border shadow-lg flex flex-col gap-1 z-20 min-w-[180px]"
+                style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
+                onMouseLeave={() => setColMenuOpen(false)}>
+                {OPTIONAL_COLUMNS.map(([k, label]) => (
+                  <label key={k} className="flex items-center gap-2 text-xs cursor-pointer whitespace-nowrap">
+                    <input type="checkbox" checked={show(k)} onChange={() => toggleCol(k)} className="accent-orange-500" />
+                    {label}
+                  </label>
+                ))}
+                {hiddenCols.size > 0 && (
+                  <button className="mt-1 text-xs underline text-left" style={{ color: 'var(--text-muted)' }}
+                    onClick={() => { setHiddenCols(new Set()); writeLs(LS_HIDDEN_COLS, '') }}>
+                    Tout réafficher
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           <button onClick={loadTours} className="px-3 py-1.5 rounded-lg border text-sm hover:opacity-80"
             style={{ ...INPUT_STYLE, color: 'var(--text-secondary)' }} title="Recharger les tournées">
             ↻
           </button>
+          {!detached && (
+            <button onClick={detach} className="px-3 py-1.5 rounded-lg border text-sm hover:opacity-80"
+              style={{ ...INPUT_STYLE, color: 'var(--text-secondary)' }} title="Ouvrir la feuille dans une fenêtre à part, plein écran">
+              ⧉ Détacher
+            </button>
+          )}
           <div className="px-3 py-1.5 rounded-lg text-sm font-semibold" style={{ backgroundColor: 'var(--bg-tertiary)' }}>
             {totals.count} tournée{totals.count > 1 ? 's' : ''} · {fmtKm(totals.km)} km · {fmtCost(totals.cost)}
           </div>
@@ -923,8 +1202,8 @@ export default function DriverWorksheet() {
                   <li key={i} className="flex gap-2">
                     <span className="font-bold shrink-0" style={{ minWidth: 70 }}>{a.tourCode}</span>
                     <span className="font-semibold shrink-0 px-1.5 rounded" style={{
-                      backgroundColor: a.kind === 'Chevauchement' || a.kind === 'Introuvable' ? 'rgba(239,68,68,0.15)' : 'rgba(234,179,8,0.15)',
-                      color: a.kind === 'Chevauchement' || a.kind === 'Introuvable' ? 'var(--color-danger)' : 'var(--color-warning)',
+                      backgroundColor: ['Chevauchement', 'Introuvable', 'Gabarit'].includes(a.kind) ? 'rgba(239,68,68,0.15)' : 'rgba(234,179,8,0.15)',
+                      color: ['Chevauchement', 'Introuvable', 'Gabarit'].includes(a.kind) ? 'var(--color-danger)' : 'var(--color-warning)',
                     }}>{a.kind}</span>
                     <span style={{ color: 'var(--text-secondary)' }}>{a.text}</span>
                   </li>
@@ -937,7 +1216,7 @@ export default function DriverWorksheet() {
 
       <div className="flex gap-3 items-start">
         {/* Tableau des tournées / Tours table */}
-        <div className="flex-1 min-w-0 rounded-lg border overflow-auto" style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-secondary)', maxHeight: 'calc(100vh - 220px)' }}>
+        <div className="flex-1 min-w-0 rounded-lg border overflow-auto" style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-secondary)', maxHeight: tableMaxHeight }}>
           {loadError ? (
             <div className="p-4 text-sm" style={{ color: 'var(--color-danger)' }}>Chargement impossible : {loadError}</div>
           ) : visibleTours.length === 0 ? (
@@ -948,20 +1227,22 @@ export default function DriverWorksheet() {
             <table className="border-separate" style={{ borderSpacing: 0, borderColor: 'var(--border-color)' }}>
               <thead className="sticky top-0" style={{ zIndex: 4 }}>
                 <tr style={{ backgroundColor: 'var(--bg-tertiary)', color: 'var(--text-muted)' }}>
-                  <th className={th} style={{ ...stickyTh(0, W_CODE), borderColor: 'var(--border-color)' }}>N°</th>
-                  <th className={th} style={{ ...stickyTh(W_CODE, W_TIME), borderColor: 'var(--border-color)' }}>H.Dép</th>
-                  <th className={th} style={{ ...stickyTh(W_CODE + W_TIME, W_DRIVER), borderColor: 'var(--border-color)' }}>Chauffeur</th>
-                  {['Prio', 'Répart.', 'Trac', 'Semi', 'Départ', 'Arrivée'].map((h) => (
-                    <th key={h} className={th} style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-tertiary)' }}>{h}</th>
-                  ))}
-                  {Array.from({ length: maxStops }, (_, i) => (
+                  {show('code') && <th className={th} style={{ ...stickyTh(0, W_CODE), borderColor: 'var(--border-color)' }}>N°</th>}
+                  <th className={th} style={{ ...stickyTh(wCode, W_TIME), borderColor: 'var(--border-color)' }}>H.Dép</th>
+                  <th className={th} style={{ ...stickyTh(wCode + W_TIME, W_DRIVER), borderColor: 'var(--border-color)' }}>Chauffeur</th>
+                  {([['prio', 'Prio'], ['repart', 'Répart.'], ['trac', 'Trac'], ['gabarit', 'Gabarit'], ['semi', 'Semi'], ['depart', 'Départ'], ['arrivee', 'Arrivée']] as const)
+                    .filter(([k]) => show(k)).map(([k, h]) => (
+                      <th key={k} className={th} style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-tertiary)' }}>{h}</th>
+                    ))}
+                  {show('pdv') && Array.from({ length: maxStops }, (_, i) => (
                     <th key={`pdv-${i}`} className={th} colSpan={2} style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-tertiary)' }}>
                       PDV {i + 1} <span className="opacity-70">/ E.P{i + 1}</span>
                     </th>
                   ))}
-                  {['Eqc', 'Km', 'T.Tour', 'Retour', 'Coût'].map((h) => (
-                    <th key={h} className={`${th} text-right`} style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-tertiary)' }}>{h}</th>
-                  ))}
+                  {([['eqc', 'Eqc'], ['km', 'Km'], ['ttour', 'T.Tour'], ['retour', 'Retour'], ['cout', 'Coût']] as const)
+                    .filter(([k]) => show(k)).map(([k, h]) => (
+                      <th key={k} className={`${th} text-right`} style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-tertiary)' }}>{h}</th>
+                    ))}
                 </tr>
               </thead>
               <tbody>
@@ -997,10 +1278,12 @@ export default function DriverWorksheet() {
                       onDrop={(e) => onTourDrop(e, t.id)}
                       style={{ backgroundColor: rowBg, outline: isDrop ? '2px solid var(--color-primary)' : undefined, outlineOffset: -2 }}
                     >
-                      <td className={`${td} font-bold`} style={{ ...stickyTd(0, W_CODE, rowBg), ...cellBorder }} title={t.wms_tour_code ? `Infolog : ${t.wms_tour_code}` : undefined}>
-                        {t.code}
-                      </td>
-                      <td className={td} style={{ ...stickyTd(W_CODE, W_TIME, rowBg), ...cellBorder }}>
+                      {show('code') && (
+                        <td className={`${td} font-bold`} style={{ ...stickyTd(0, W_CODE, rowBg), ...cellBorder }} title={t.wms_tour_code ? `Infolog : ${t.wms_tour_code}` : undefined}>
+                          {t.code}
+                        </td>
+                      )}
+                      <td className={td} style={{ ...stickyTd(wCode, W_TIME, rowBg), ...cellBorder }} title={show('code') ? undefined : t.code}>
                         {/* #131 : heure saisissable sur la feuille */}
                         {editable ? (
                           <input type="time" value={timeValue}
@@ -1014,33 +1297,37 @@ export default function DriverWorksheet() {
                             title={unscheduled ? 'Tournée pas encore ordonnancée : saisir l\u2019heure de départ' : 'Heure de départ'} />
                         ) : (t.departure_time || '—')}
                       </td>
-                      <td className={td} style={{ ...stickyTd(W_CODE + W_TIME, W_DRIVER, rowBg), ...cellBorder }}>
+                      <td className={td} style={{ ...stickyTd(wCode + W_TIME, W_DRIVER, rowBg), ...cellBorder }}>
                         <DriverCell
                           tour={t}
                           pendingAssignment={p}
-                          pendingContractCode={p?.contract_id ? contractMap.get(p.contract_id)?.code : undefined}
-                          contractCode={t.contract_id ? contractMap.get(t.contract_id)?.code : undefined}
+                          pendingContract={p?.contract_id ? contractMap.get(p.contract_id) : undefined}
+                          contract={t.contract_id ? contractMap.get(t.contract_id) : undefined}
                           canUpdate={canUpdate}
                           onRevert={() => patchPending(t, undefined)}
                           onClear={() => patchPending(t, { driver_name: null, driver_code_infolog: null })}
                         />
                       </td>
-                      {/* #131 : priorité saisissable (ordre ERT de l'export WMS) */}
-                      <td className={td} style={cellBorder}>
-                        {editable ? (
-                          <input type="number" step="0.5" min={0} value={prioValue ?? ''}
-                            onChange={(e) => patchPending(t, { priority: e.target.value === '' ? null : Number(e.target.value) })}
-                            className="w-14 px-1 py-0.5 rounded border text-xs" placeholder="Prio"
-                            style={{ ...INPUT_STYLE, borderColor: p?.priority !== undefined ? 'var(--color-primary)' : 'var(--border-color)' }} />
-                        ) : (t.priority ?? '')}
-                      </td>
-                      <td className={td} style={{ ...cellBorder, color: 'var(--text-muted)' }}
-                        title={`Répartition du ${t.date}${t.delivery_date ? `, livraison le ${t.delivery_date}` : ', pas encore datée'}`}>
-                        {fmtDayShort(t.date)}
-                        {unscheduled && <span className="ml-1 font-semibold" style={{ color: 'var(--color-warning)' }}>à ordo.</span>}
-                      </td>
+                      {/* #131 : priorité saisissable (ordre ERT de l'export WMS).
+                          #136 : enregistrée en attente en quittant la case, la
+                          feuille se range alors dans l'ordre des priorités. */}
+                      {show('prio') && (
+                        <td className={td} style={cellBorder}>
+                          {editable ? (
+                            <PrioInput value={prioValue} modified={p?.priority !== undefined}
+                              onCommit={(v) => patchPending(t, { priority: v })} />
+                          ) : (t.priority ?? '')}
+                        </td>
+                      )}
+                      {show('repart') && (
+                        <td className={td} style={{ ...cellBorder, color: 'var(--text-muted)' }}
+                          title={`Répartition du ${t.date}${t.delivery_date ? `, livraison le ${t.delivery_date}` : ', pas encore datée'}`}>
+                          {fmtDayShort(t.date)}
+                          {unscheduled && <span className="ml-1 font-semibold" style={{ color: 'var(--color-warning)' }}>à ordo.</span>}
+                        </td>
+                      )}
                       {/* #114 : presté = code court du contrat (« 123 ») dans Trac */}
-                      <td className={td} style={cellBorder}>
+                      {show('trac') && <td className={td} style={cellBorder}>
                         {/* #89 : tournée à ordonnancer avec un chauffeur base = choisir son tracteur */}
                         {canUpdate && unscheduled && !effContractId && effectiveDriver(t) ? (
                           <select value={effTractorId ?? ''}
@@ -1052,52 +1339,77 @@ export default function DriverWorksheet() {
                             {tractors.map((v) => <option key={v.id} value={v.id}>{v.code}</option>)}
                           </select>
                         ) : effTractorId ? (vehicleMap.get(effTractorId)?.code ?? `#${effTractorId}`) : (contract?.code ?? '')}
-                      </td>
-                      <td className={td} style={cellBorder}>
-                        {semi || (() => {
-                          const g = gabaritImpose(stops.map((st) => pdvMap.get(st.pdv_id)))
-                          return g ? (
-                            <span className="font-semibold" style={{ color: 'var(--color-warning)' }}
-                              title={`Gabarit imposé par la fiche PDV : ${g.pdvs.join(', ')}`}>
-                              ⚠ {g.label}
-                            </span>
-                          ) : ''
-                        })()}
-                      </td>
-                      <td className={td} style={cellBorder} title={depBase?.name}>{depBase?.code ?? ''}</td>
-                      <td className={td} style={cellBorder} title={arrBase?.name}>{arrBase?.code ?? ''}</td>
-                      {Array.from({ length: maxStops }, (_, i) => {
+                      </td>}
+                      {/* #133 : gabarit modifiable sans déconstruire la tournée */}
+                      {show('gabarit') && (
+                        <td className={td} style={cellBorder}>
+                          <VehicleTypeSwitch tour={t} pdvMap={pdvMap} onChanged={loadTours} width={118} />
+                        </td>
+                      )}
+                      {show('semi') && (
+                        <td className={td} style={cellBorder}>
+                          {semi || (() => {
+                            const g = gabaritImpose(stops.map((st) => pdvMap.get(st.pdv_id)))
+                            return g ? (
+                              <span className="font-semibold" style={{ color: 'var(--color-warning)' }}
+                                title={`Gabarit imposé par la fiche PDV : ${g.pdvs.join(', ')}`}>
+                                ⚠ {g.label}
+                              </span>
+                            ) : ''
+                          })()}
+                        </td>
+                      )}
+                      {show('depart') && <td className={td} style={cellBorder} title={depBase?.name}>{depBase?.code ?? ''}</td>}
+                      {show('arrivee') && <td className={td} style={cellBorder} title={arrBase?.name}>{arrBase?.code ?? ''}</td>}
+                      {show('pdv') && Array.from({ length: maxStops }, (_, i) => {
                         const s = stops[i]
                         const pdv = s ? pdvMap.get(s.pdv_id) : undefined
+                        /* #135 : un PDV se glisse sur un autre PDV (il prend sa
+                           place) ou sur une case vide / une ligne (en dernier). */
+                        const movable = stopMovable(t)
+                        const dropHere = stopDrop?.tourId === t.id && stopDrop.index === (s ? i : null)
+                        const dropProps = {
+                          onDragOver: (e: DragEvent<HTMLTableCellElement>) => onStopDragOver(e, t, s ? i : null),
+                          onDrop: (e: DragEvent<HTMLTableCellElement>) => onStopDrop(e, t, s ? i : null),
+                        }
+                        const dropStyle = dropHere ? { boxShadow: 'inset 3px 0 0 var(--color-primary)' } : {}
                         return [
-                          <td key={`p${i}`} className={td} style={{ ...cellBorder, borderLeft: '1px solid var(--border-color)' }} title={pdv?.name}>
+                          <td key={`p${i}`} className={td} {...dropProps}
+                            style={{ ...cellBorder, borderLeft: '1px solid var(--border-color)', ...dropStyle }}
+                            title={s ? `${pdv?.name ?? ''}${movable ? ' — glisser pour déplacer ce PDV' : ''}` : undefined}>
                             {s ? (
-                              <div className="leading-tight">
+                              <div className={`leading-tight${movable ? ' cursor-grab' : ''}`} draggable={movable && !movingStop}
+                                onDragStart={(e) => onStopDragStart(e, t, s.id, pdv?.code ?? String(s.pdv_id))}
+                                onDragEnd={() => setStopDrop(null)}>
                                 <div className="font-bold">{pdv?.code ?? `#${s.pdv_id}`}</div>
                                 <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{pdv?.city ?? ''}</div>
                               </div>
                             ) : null}
                           </td>,
-                          <td key={`e${i}`} className={`${td} text-right`} style={{ ...cellBorder, color: 'var(--text-secondary)' }}>
+                          <td key={`e${i}`} className={`${td} text-right`} {...dropProps} style={{ ...cellBorder, color: 'var(--text-secondary)' }}>
                             {s ? fmtEqc(s.eqp_count) : ''}
                           </td>,
                         ]
                       })}
-                      <td className={`${td} text-right font-semibold`} style={{
-                        ...cellBorder,
-                        color: over ? 'var(--color-danger)' : undefined,
-                        backgroundColor: over ? 'rgba(239,68,68,0.12)' : undefined,
-                      }} title={t.capacity_eqp != null ? `Capacité ${t.capacity_eqp}` : undefined}>
-                        {fmtEqc(t.total_eqp ?? 0)}{t.capacity_eqp != null && <span className="opacity-60 font-normal">/{t.capacity_eqp}</span>}
-                      </td>
-                      <td className={`${td} text-right`} style={cellBorder}>{fmtKm(t.total_km)}</td>
-                      <td className={`${td} text-right`} style={cellBorder}
-                        title={t.total_duration_minutes == null && estimated[t.id] != null ? 'Estimation : tournée pas encore ordonnancée' : undefined}>
-                        {t.total_duration_minutes != null ? fmtHM(t.total_duration_minutes)
-                          : estimated[t.id] != null ? <span style={{ color: 'var(--text-muted)' }}>~{fmtHM(estimated[t.id])}</span> : '—'}
-                      </td>
-                      <td className={`${td} text-right`} style={cellBorder}>{t.return_time || '—'}</td>
-                      <td className={`${td} text-right`} style={cellBorder}>{fmtCost(t.total_cost)}</td>
+                      {show('eqc') && (
+                        <td className={`${td} text-right font-semibold`} style={{
+                          ...cellBorder,
+                          color: over ? 'var(--color-danger)' : undefined,
+                          backgroundColor: over ? 'rgba(239,68,68,0.12)' : undefined,
+                        }} title={t.capacity_eqp != null ? `Capacité ${t.capacity_eqp}` : undefined}>
+                          {fmtEqc(t.total_eqp ?? 0)}{t.capacity_eqp != null && <span className="opacity-60 font-normal">/{t.capacity_eqp}</span>}
+                        </td>
+                      )}
+                      {show('km') && <td className={`${td} text-right`} style={cellBorder}>{fmtKm(t.total_km)}</td>}
+                      {show('ttour') && (
+                        <td className={`${td} text-right`} style={cellBorder}
+                          title={t.total_duration_minutes == null && estimated[t.id] != null ? 'Estimation : tournée pas encore ordonnancée' : undefined}>
+                          {t.total_duration_minutes != null ? fmtHM(t.total_duration_minutes)
+                            : estimated[t.id] != null ? <span style={{ color: 'var(--text-muted)' }}>~{fmtHM(estimated[t.id])}</span> : '—'}
+                        </td>
+                      )}
+                      {show('retour') && <td className={`${td} text-right`} style={cellBorder}>{t.return_time || '—'}</td>}
+                      {show('cout') && <td className={`${td} text-right`} style={cellBorder}>{fmtCost(t.total_cost)}</td>}
                     </tr>
                   )
                 })}
@@ -1107,7 +1419,7 @@ export default function DriverWorksheet() {
         </div>
 
         {/* Panneau chauffeurs / Driver panel */}
-        <div className="w-[340px] shrink-0 rounded-lg border flex flex-col" style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-secondary)', maxHeight: 'calc(100vh - 220px)' }}>
+        <div className="w-[340px] shrink-0 rounded-lg border flex flex-col" style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-secondary)', maxHeight: tableMaxHeight }}>
           <div className="p-2 border-b flex flex-col gap-2" style={{ borderColor: 'var(--border-color)' }}>
             <div>
               <div className="text-sm font-bold">Chauffeurs</div>
@@ -1185,12 +1497,38 @@ export default function DriverWorksheet() {
   )
 }
 
+/* #131 — Nom affiché d'un moyen presté : le véhicule (« FULL Porteur 01 »),
+   le code court restant dans la colonne Trac. / Contract display name. */
+function contractName(c: Contract | undefined): string | undefined {
+  return c ? (c.vehicle_name || c.transporter_name || c.code) : undefined
+}
+
+/* #136 — Priorité saisie, appliquée en quittant la case (ou Entrée) : la
+   feuille se retrie alors sans faire sauter la ligne pendant la frappe. */
+function PrioInput({ value, modified, onCommit }: { value: number | null; modified: boolean; onCommit: (v: number | null) => void }) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const commit = () => {
+    if (draft === null) return
+    const v = draft.trim() === '' ? null : Number(draft.replace(',', '.'))
+    setDraft(null)
+    if (v === null || Number.isFinite(v)) onCommit(v)
+  }
+  return (
+    <input type="text" inputMode="decimal" value={draft ?? (value ?? '')}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }}
+      className="w-14 px-1 py-0.5 rounded border text-xs" placeholder="Prio"
+      style={{ ...INPUT_STYLE, borderColor: modified ? 'var(--color-primary)' : 'var(--border-color)' }} />
+  )
+}
+
 /* Cellule « Chauffeur » d'une tournée / Tour driver cell */
-function DriverCell({ tour, pendingAssignment, pendingContractCode, contractCode, canUpdate, onRevert, onClear }: {
+function DriverCell({ tour, pendingAssignment, pendingContract, contract, canUpdate, onRevert, onClear }: {
   tour: Tour
   pendingAssignment: PendingAssignment | undefined
-  pendingContractCode?: string
-  contractCode: string | undefined
+  pendingContract?: Contract
+  contract: Contract | undefined
   canUpdate: boolean
   onRevert: () => void
   onClear: () => void
@@ -1201,8 +1539,8 @@ function DriverCell({ tour, pendingAssignment, pendingContractCode, contractCode
     return (
       <div className="flex items-center min-w-0">
         <span className="italic font-semibold truncate" style={{ color: 'var(--color-primary)' }}
-          title={`Contrat en attente${contractCode ? ` (avant : ${contractCode})` : ''}`}>
-          {pendingContractCode ?? `#${pendingAssignment.contract_id}`} (presté)
+          title={`Contrat en attente${pendingContract ? ` ${pendingContract.code} — ${pendingContract.transporter_name}` : ''}${contract ? ` (avant : ${contractName(contract)})` : ''}`}>
+          {contractName(pendingContract) ?? `#${pendingAssignment.contract_id}`} (presté)
         </span>
         <button className={btn} style={{ color: 'var(--color-primary)' }} onClick={onRevert} title="Annuler cette affectation en attente">×</button>
       </div>
@@ -1231,9 +1569,9 @@ function DriverCell({ tour, pendingAssignment, pendingContractCode, contractCode
       </div>
     )
   }
-  if (contractCode) {
-    /* Tournée prestée : le « chauffeur » est le contrat / Subcontracted tour */
-    return <span className="truncate" style={{ color: 'var(--text-secondary)' }} title="Contrat transporteur">{contractCode}</span>
+  if (contract) {
+    /* Tournée prestée : le « chauffeur » est le moyen (#131 : son nom) */
+    return <span className="truncate" style={{ color: 'var(--text-secondary)' }} title={`Contrat ${contract.code} — ${contract.transporter_name}`}>{contractName(contract)}</span>
   }
   return <span style={{ color: 'var(--text-muted)' }}>—</span>
 }

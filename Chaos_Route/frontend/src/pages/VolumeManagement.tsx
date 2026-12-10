@@ -106,7 +106,9 @@ export default function VolumeManagement() {
     { key: 'date', label: t('common.date'), type: 'date', required: true },
     {
       key: 'pdv_id', label: t('volumes.pdv'), type: 'select', required: true,
-      options: pdvs.map((p) => ({ value: String(p.id), label: `${p.code} — ${p.name}` })),
+      /* #137 : liste triée par numéro de PDV (les 98.. ne se mêlent plus aux 99..) */
+      options: [...pdvs].sort((a, b) => a.code.localeCompare(b.code, 'fr', { numeric: true }))
+        .map((p) => ({ value: String(p.id), label: `${p.code} — ${p.name}` })),
     },
     { key: 'eqp_count', label: t('volumes.eqpCount'), type: 'number', required: true, min: 0.01, step: 0.01 },
     { key: 'weight_kg', label: t('volumes.weightKg'), type: 'number', step: 0.01 },

@@ -36,7 +36,10 @@ async def list_pdvs(
     user_region_ids = get_user_region_ids(user)
     if user_region_ids is not None:
         query = query.where(PDV.region_id.in_(user_region_ids))
-    query = query.order_by(PDV.id).offset(offset).limit(limit)
+    # #137 (Gaetan) : « les 98.. sont mélangés avec les 99.. » — les listes de
+    # PDV suivaient l'ordre de création. Tri par numéro (id en départage, pour
+    # une pagination stable). / Sorted by PDV number; id keeps paging stable.
+    query = query.order_by(PDV.code, PDV.id).offset(offset).limit(limit)
     result = await db.execute(query)
     return result.scalars().all()
 

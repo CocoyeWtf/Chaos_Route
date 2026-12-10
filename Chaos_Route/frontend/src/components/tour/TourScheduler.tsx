@@ -8,10 +8,12 @@ import { useAuthStore } from '../../stores/useAuthStore'
 import { TourGantt, type GanttTour } from './TourGantt'
 import { TourPrintPlan } from './TourPrintPlan'
 import { formatDuration, parseTime, formatTime, formatDate, DEFAULT_DOCK_TIME, DEFAULT_UNLOAD_PER_EQP } from '../../utils/tourTimeUtils'
-import { driverWorksOn, stopTemperatures, contractLabel } from '../../types'
+import { driverWorksOn, stopTemperatures, contractLabel, compareContracts } from '../../types'
 import { ChangeBaseDialog } from './ChangeBaseDialog'
 import { PooledToursPanel } from './PooledToursPanel'
-import { VEHICLE_TYPE_DEFAULTS, TEMPERATURE_TYPE_LABELS, TEMPERATURE_COLORS, TOUR_TYPE_LABELS } from '../../types'
+import { TEMPERATURE_TYPE_LABELS, TEMPERATURE_COLORS, TOUR_TYPE_LABELS } from '../../types'
+import VehicleTypeSwitch from './VehicleTypeSwitch'
+import { confirmForceVehicle, vehicleViolationText } from '../../utils/vehicleOverride'
 import api, { downloadPostierPlanning } from '../../services/api'
 import { CostBreakdown } from './CostBreakdown'
 import { TransporterConfirmationModal, type ConfirmTransporter } from './TransporterConfirmationModal'
@@ -132,6 +134,8 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
   const canUnschedule = useAuthStore((s) => s.hasPermission('tour-unschedule', 'update'))
   const canDeleteTours = useAuthStore((s) => s.hasPermission('tour-planning', 'delete'))
   const canUpdatePlanning = useAuthStore((s) => s.hasPermission('tour-planning', 'update'))
+  /* #43 (solution b) : forcer un moyen de transport non adapté */
+  const canForceVehicle = useAuthStore((s) => s.hasPermission('vehicle-override', 'update'))
 
   const regionParams = selectedRegionId ? { region_id: selectedRegionId } : undefined
   const { data: bases } = useApi<BaseLogistics>('/bases', regionParams)
@@ -245,6 +249,8 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
 
   /* Expansion boites / Box expansion */
   const [expandedTourIds, setExpandedTourIds] = useState<Set<number>>(new Set())
+  /* #43 — Contenu des navettes dépliées (volumes rattachés, sans arrêt) */
+  const [navetteCargo, setNavetteCargo] = useState<Record<number, Volume[]>>({})
 
   /* Split prefs */
   const [prefs, setPrefs] = useState<SchedulerPrefs>(loadPrefs)
@@ -288,11 +294,22 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
       ])
       setTours(toursRes.data)
       setTimeline(timelineRes.data)
+      setNavetteCargo({})
     } catch {
       setTours([])
       setTimeline([])
     }
   }, [selectedDate])
+
+  /* #43 — Charger le contenu des navettes dépliées / Load expanded navettes' cargo */
+  useEffect(() => {
+    const ids = tours.filter((t) => t.tour_type === 'NAVETTE' && expandedTourIds.has(t.id) && !navetteCargo[t.id]).map((t) => t.id)
+    for (const id of ids) {
+      api.get<Volume[]>('/volumes/', { params: { tour_id: id, limit: 5000 } })
+        .then(({ data }) => setNavetteCargo((prev) => ({ ...prev, [id]: data })))
+        .catch(() => setNavetteCargo((prev) => ({ ...prev, [id]: [] })))
+    }
+  }, [tours, expandedTourIds, navetteCargo])
 
   useEffect(() => {
     loadData()
@@ -894,7 +911,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
   }
 
   /* Planifier un tour / Schedule a tour */
-  const handleSchedule = async (tourId: number, force = false, allowOverlap = false): Promise<void> => {
+  const handleSchedule = async (tourId: number, force = false, allowOverlap = false, forceVehicle = false): Promise<void> => {
     const input = scheduleInputs[tourId]
     if (!input?.time) return
     // Validation selon mode / Validate by mode
@@ -923,6 +940,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
         params: {
           ...(force ? { force: true } : {}),
           ...(allowOverlap ? { allow_overlap: true } : {}),
+          ...(forceVehicle ? { force_vehicle: true } : {}),
         },
       })
       await loadData()
@@ -942,7 +960,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
         )
         if (confirmed) {
           setScheduling(null)
-          return handleSchedule(tourId, force, true)
+          return handleSchedule(tourId, force, true, forceVehicle)
         }
       } else if (status === 422 && detail?.startsWith('OVER_10H:')) {
         const totalTime = detail.replace('OVER_10H:', '')
@@ -951,7 +969,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
         )
         if (confirmed) {
           setScheduling(null)
-          return handleSchedule(tourId, true, allowOverlap)
+          return handleSchedule(tourId, true, allowOverlap, forceVehicle)
         }
       } else if (status === 422 && detail?.startsWith('DOCK_TAILGATE:')) {
         const violations = detail.replace('DOCK_TAILGATE:', '')
@@ -961,8 +979,15 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
           return v
         }).join('\n'))
       } else if (status === 422 && detail?.startsWith('VEHICLE_TYPE:')) {
-        const violations = detail.replace('VEHICLE_TYPE:', '')
-        alert('Type de véhicule incompatible :\n\n' + violations.split(' | ').join('\n'))
+        // #43 (solution b) : forçable par le titulaire du droit dédié, après
+        // double alerte ; tracé à son nom côté serveur.
+        const why = vehicleViolationText(detail)
+        if (!canForceVehicle) {
+          alert(`Type de véhicule incompatible :\n\n${why}\n\nLe forcer demande le droit « Forcer un moyen de transport non adapté ».`)
+        } else if (confirmForceVehicle(why)) {
+          setScheduling(null)
+          return handleSchedule(tourId, force, allowOverlap, true)
+        }
       } else if (status === 422 && detail?.startsWith('DELIVERY_WINDOW:')) {
         const violations = detail.replace('DELIVERY_WINDOW:', '')
         const confirmed = window.confirm(
@@ -970,7 +995,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
         )
         if (confirmed) {
           setScheduling(null)
-          return handleSchedule(tourId, true, allowOverlap)
+          return handleSchedule(tourId, true, allowOverlap, forceVehicle)
         }
       } else if (status === 422 && detail?.startsWith('CONTRACT_UNAVAILABLE:')) {
         const unavailDate = detail.replace('CONTRACT_UNAVAILABLE:', '')
@@ -1271,12 +1296,6 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
     }
   }
 
-  const getVehicleLabel = (tour: Tour): string => {
-    const vt = tour.vehicle_type as VehicleType | undefined
-    if (vt && VEHICLE_TYPE_DEFAULTS[vt]) return VEHICLE_TYPE_DEFAULTS[vt].label
-    return tour.vehicle_type ?? '—'
-  }
-
   /* Liste des stops d'un tour avec badges reprises + dispatch info / Stop list with pickup badges + dispatch info */
   /* Permuter un PDV vers le haut/bas (mode édition) + recalcul serveur /
      Move a PDV stop up/down (edit mode) with server-side recompute */
@@ -1300,6 +1319,39 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
   }
 
   const renderStopList = (tour: Tour) => {
+    /* #43 (Gaetan, 09/12) : « dans l'ordo le tour est bien là, mais quand on
+       regarde le détail, il n'y a aucune indication des PDV mis à
+       l'intérieur ». Une navette n'a pas d'arrêt : ses volumes voyagent en
+       passagers, rattachés par tour_id. On les liste. / Navette cargo. */
+    if (tour.tour_type === 'NAVETTE') {
+      const cargo = navetteCargo[tour.id]
+      if (!cargo) return <div className="mt-1 mb-2 text-[11px] pl-2" style={{ color: 'var(--text-muted)' }}>Chargement du contenu…</div>
+      if (cargo.length === 0) {
+        return <div className="mt-1 mb-2 text-[11px] pl-2" style={{ color: 'var(--text-muted)' }}>
+          {tour.navette_arrived_at ? 'Navette arrivée : les volumes ont été remis à disposition sur la base d’arrivée.' : 'Aucun volume embarqué.'}
+        </div>
+      }
+      const sorted = [...cargo].sort((a, b) => (a.pdv_code ?? pdvMap.get(a.pdv_id)?.code ?? '').localeCompare(b.pdv_code ?? pdvMap.get(b.pdv_id)?.code ?? '', 'fr', { numeric: true }))
+      return (
+        <div className="mt-1 mb-2 space-y-0.5">
+          <div className="text-[10px] font-semibold uppercase pl-2" style={{ color: 'var(--text-muted)' }}>
+            Volumes transportés ({cargo.length}) — {cargo.reduce((s, v) => s + (v.eqp_count || 0), 0).toFixed(1).replace(/\.0$/, '')} EQC
+          </div>
+          {sorted.map((v) => {
+            const pdv = pdvMap.get(v.pdv_id)
+            return (
+              <div key={v.id} className="flex flex-wrap items-center gap-x-1.5 text-[11px] pl-2" style={{ color: 'var(--text-muted)' }}>
+                <span className="font-bold" style={{ color: 'var(--text-primary)' }}>{v.pdv_code ?? pdv?.code ?? `#${v.pdv_id}`}</span>
+                <span>{v.pdv_name ?? pdv?.name ?? ''}</span>
+                <span className="px-1 rounded text-[10px] font-semibold" style={{ backgroundColor: `${TEMPERATURE_COLORS[v.temperature_class] ?? '#888'}22`, color: TEMPERATURE_COLORS[v.temperature_class] ?? 'var(--text-muted)' }}>{v.temperature_class}</span>
+                <span className="font-semibold">{v.eqp_count} EQC</span>
+                {v.dispatch_date && <span>· répart. {v.dispatch_date.split('-').reverse().slice(0, 2).join('/')}{v.dispatch_time ? ` ${v.dispatch_time.slice(0, 5)}` : ''}</span>}
+              </div>
+            )
+          })}
+        </div>
+      )
+    }
     const sortedStops = [...(tour.stops ?? [])].sort((a, b) => a.sequence_order - b.sequence_order)
     if (sortedStops.length === 0) return null
     const canReorder = editingTourId === tour.id && sortedStops.length > 1
@@ -2348,14 +2400,20 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
                           </span>
                         )}
 
-                        {/* Badge véhicule (type) — largeur fixe pour alignement uniforme */}
-                        <span
-                          className="text-[10px] font-bold px-1 py-0.5 rounded shrink-0 truncate text-center"
-                          style={{ width: '104px', backgroundColor: 'rgba(249,115,22,0.15)', color: 'var(--color-primary)' }}
-                          title={`${getVehicleLabel(tour)}(${tour.capacity_eqp ?? 0})`}
-                        >
-                          {getVehicleLabel(tour)}({tour.capacity_eqp ?? 0})
-                        </span>
+                        {/* Badge véhicule (type) — largeur fixe pour alignement uniforme.
+                            #133 : c'est aussi le sélecteur de gabarit (semi 54 →
+                            porteur…) sans déconstruire la tournée. */}
+                        <VehicleTypeSwitch
+                          tour={tour}
+                          pdvMap={pdvMap}
+                          onChanged={async () => {
+                            await loadData()
+                            try {
+                              const { data: fresh } = await api.get<Tour>(`/tours/${tour.id}`)
+                              loadContractsForTour(fresh, scheduleInputs[tour.id]?.deliveryDate || undefined)
+                            } catch { /* liste des contrats rechargée au prochain dépliage */ }
+                          }}
+                        />
 
                         {/* Badge activité / Activity badge */}
                         {tour.temperature_type && (
@@ -2502,12 +2560,12 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
                             <option value="">Chauffeur…</option>
                             <optgroup label="Prestés (tracteur + remorque)">
                               {allContracts.filter((c) => c.provides_tractor !== false && modeForContract(c) === 'preste')
-                                .sort((a, b) => contractLabel(a).localeCompare(contractLabel(b), 'fr', { numeric: true }))
+                                .sort(compareContracts)
                                 .map((c) => <option key={c.id} value={`c:${c.id}`}>{contractLabel(c)}</option>)}
                             </optgroup>
                             <optgroup label="Traction — remorque CMRO (mixte)">
                               {allContracts.filter((c) => c.provides_tractor !== false && modeForContract(c) === 'mixte')
-                                .sort((a, b) => contractLabel(a).localeCompare(contractLabel(b), 'fr', { numeric: true }))
+                                .sort(compareContracts)
                                 .map((c) => <option key={c.id} value={`c:${c.id}`}>{contractLabel(c)}</option>)}
                             </optgroup>
                             <optgroup label="Chauffeurs base (propre)">
@@ -2573,7 +2631,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
                                   à atteindre le contrat voulu. /
                                   Alphabetical order makes type-ahead usable. */}
                               {[...contracts]
-                                .sort((a, b) => contractLabel(a).localeCompare(contractLabel(b), 'fr', { numeric: true }))
+                                .sort(compareContracts)
                                 .map((c) => (
                                   <option key={c.id} value={c.id}>{contractLabel(c)}</option>
                                 ))}
@@ -2649,7 +2707,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
                                 {/* Même tri alphabétique que le mode Presté (#52, #95) :
                                     la liste Mixte avait été oubliée. */}
                                 {[...contracts]
-                                  .sort((a, b) => contractLabel(a).localeCompare(contractLabel(b), 'fr', { numeric: true }))
+                                  .sort(compareContracts)
                                   .map((c) => (
                                     <option key={c.id} value={c.id}>{contractLabel(c)}</option>
                                   ))}

@@ -68,6 +68,11 @@ RESOURCES = [
     "base-drivers",
     "tour-stop-modify",
     "tour-unschedule",  # Retirer la planification d'un tour (transport, pas le postier)
+    # #43 / #75 (Gaetan, 09/12 : « solution (b) ») — Forcer un moyen de
+    # transport que la fiche PDV refuse, ou qui ne correspond pas au gabarit
+    # prévu pour la tournée. Un droit plutôt qu'un mot de passe partagé : on
+    # sait qui a forcé. / Force a vehicle type the PDV refuses.
+    "vehicle-override",
     # Board de tickets (#102). La ressource etait deja lue par le code
     # (`require_permission("tickets", "update")`) mais absente de cette liste :
     # aucun role ne pouvait donc la porter, et le board restait ouvert a tout

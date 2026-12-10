@@ -5,9 +5,10 @@ import { useTranslation } from 'react-i18next'
 import { QRCodeSVG } from 'qrcode.react'
 import api, { downloadPostierPlanning } from '../services/api'
 import type { Tour, BaseLogistics, Contract, PDV, Volume, ManifestLine, ManifestImportResult, MobileDevice, VehicleSummary, TemperatureClass } from '../types'
-import { TEMPERATURE_COLORS, TOUR_TYPE_LABELS, stopTemperatures, contractLabel } from '../types'
+import { TEMPERATURE_COLORS, TOUR_TYPE_LABELS, stopTemperatures, contractLabel, compareContracts } from '../types'
 import { TourWaybill } from '../components/tour/TourWaybill'
 import { CmrOverlay } from '../components/tour/CmrOverlay'
+import { confirmForceVehicle, vehicleViolationText } from '../utils/vehicleOverride'
 import { DriverRouteSheet } from '../components/tour/DriverRouteSheet'
 import { TourGantt } from '../components/operations/TourGantt'
 import { computeTourDelay, detectSecondTourImpacts, DELAY_COLORS } from '../utils/tourDelay'
@@ -1185,6 +1186,11 @@ function ReassignInline({ tour, onDone }: { tour: Tour; onDone: () => Promise<vo
   const [tractorId, setTractorId] = useState<number | ''>('')
   const [driverName, setDriverName] = useState('')
   const [busy, setBusy] = useState(false)
+  /* #43 (solution b) : « au niveau de la poste […] le moyen de transport
+     pourra aussi être forcé selon les besoins, MAIS avec un garde-fou ». Le
+     titulaire du droit voit aussi les moyens non adaptés, à part. */
+  const canForceVehicle = useAuthStore((s) => s.hasPermission('vehicle-override', 'update'))
+  const [otherContracts, setOtherContracts] = useState<Contract[]>([])
 
   useEffect(() => {
     if (!open) return
@@ -1194,21 +1200,28 @@ function ReassignInline({ tour, onDone }: { tour: Tour; onDone: () => Promise<vo
       temperature_type: tour.temperature_type || undefined, tour_id: tour.id,
     }
     api.get<Contract[]>('/tours/available-contracts', { params }).then((r) => setContracts(r.data)).catch(() => setContracts([]))
+    if (canForceVehicle) {
+      api.get<Contract[]>('/tours/available-contracts', {
+        params: { date: params.date, base_id: params.base_id, temperature_type: params.temperature_type },
+      }).then((r) => setOtherContracts(r.data)).catch(() => setOtherContracts([]))
+    }
     if (tour.vehicle_type) {
       api.get<{ id: number; label: string; is_tractor: boolean }[]>('/tours/available-vehicles', { params })
         .then((r) => setTractors(r.data.filter((v) => v.is_tractor))).catch(() => setTractors([]))
     }
     api.get('/base-drivers/', { params: { base_id: tour.base_id } }).then((r) => setDrivers(r.data)).catch(() => setDrivers([]))
-  }, [open, tour])
+  }, [open, tour, canForceVehicle])
 
-  const submit = async (allowOverlap = false): Promise<void> => {
+  const submit = async (allowOverlap = false, forceVehicle = false): Promise<void> => {
     const driver = drivers.find((d) => `${d.last_name} ${d.first_name}` === driverName)
     const body = mode === 'preste'
       ? { contract_id: contractId || null, driver_name: driverName || null }
       : { tractor_id: tractorId || null, driver_name: driverName || null, driver_code_infolog: driver?.code_infolog ?? null }
     setBusy(true)
     try {
-      await api.put(`/tours/${tour.id}/reassign`, body, { params: allowOverlap ? { allow_overlap: true } : undefined })
+      await api.put(`/tours/${tour.id}/reassign`, body, {
+        params: { ...(allowOverlap ? { allow_overlap: true } : {}), ...(forceVehicle ? { force_vehicle: true } : {}) },
+      })
       setOpen(false)
       await onDone()
     } catch (e: unknown) {
@@ -1217,7 +1230,15 @@ function ReassignInline({ tour, onDone }: { tour: Tour; onDone: () => Promise<vo
       if (err.response?.status === 409 && detail?.startsWith('Overlap')) {
         if (window.confirm(`Chevauchement détecté (${detail}).\nLes heures calculées peuvent différer du réel. Confirmer ?`)) {
           setBusy(false)
-          return submit(true)
+          return submit(true, forceVehicle)
+        }
+      } else if (err.response?.status === 422 && detail?.startsWith('VEHICLE_TYPE:')) {
+        const why = vehicleViolationText(detail)
+        if (!canForceVehicle) {
+          alert(`Moyen non adapté :\n\n${why}\n\nLe forcer demande le droit « Forcer un moyen de transport non adapté ».`)
+        } else if (confirmForceVehicle(why)) {
+          setBusy(false)
+          return submit(allowOverlap, true)
         }
       } else {
         alert(detail ?? 'Changement impossible')
@@ -1251,9 +1272,18 @@ function ReassignInline({ tour, onDone }: { tour: Tour; onDone: () => Promise<vo
       {mode === 'preste' ? (
         <select value={contractId} onChange={(e) => setContractId(e.target.value ? Number(e.target.value) : '')} className={sel} style={selStyle}>
           <option value="">Contrat…</option>
-          {[...contracts].sort((a, b) => a.code.localeCompare(b.code, 'fr', { numeric: true })).map((c) => (
+          {[...contracts].sort(compareContracts).map((c) => (
             <option key={c.id} value={c.id}>{contractLabel(c)}</option>
           ))}
+          {canForceVehicle && (() => {
+            const ok = new Set(contracts.map((c) => c.id))
+            const autres = otherContracts.filter((c) => !ok.has(c.id)).sort(compareContracts)
+            return autres.length > 0 ? (
+              <optgroup label="⚠ Non adaptés à cette tournée (forçage)">
+                {autres.map((c) => <option key={c.id} value={c.id}>{contractLabel(c)}</option>)}
+              </optgroup>
+            ) : null
+          })()}
         </select>
       ) : (
         <>

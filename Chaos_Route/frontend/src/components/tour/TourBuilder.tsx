@@ -6,6 +6,8 @@ import { useApi } from '../../hooks/useApi'
 import { useTour } from '../../hooks/useTour'
 import { useAppStore } from '../../stores/useAppStore'
 import { useTourStore } from '../../stores/useTourStore'
+import { useAuthStore } from '../../stores/useAuthStore'
+import { confirmForceVehicle } from '../../utils/vehicleOverride'
 import { Group, Panel, useDefaultLayout } from 'react-resizable-panels'
 import { VehicleSelector } from './VehicleSelector'
 import { VolumePanel } from './VolumePanel'
@@ -19,7 +21,7 @@ import { create } from '../../services/api'
 import api from '../../services/api'
 import type { VehicleType, TemperatureType, TemperatureClass, Volume, PDV, BaseLogistics, Tour, TourStop, DistanceEntry, Contract, PdvPickupSummary, Supplier } from '../../types'
 import type { PdvVolumeStatus } from '../map/PdvMarker'
-import { VEHICLE_TYPE_DEFAULTS, SELECTABLE_VEHICLE_TYPES, TEMPERATURE_TYPE_LABELS, suggestVehicleType, TEMPERATURE_COLORS, contractLabel } from '../../types'
+import { VEHICLE_TYPE_DEFAULTS, SELECTABLE_VEHICLE_TYPES, TEMPERATURE_TYPE_LABELS, suggestVehicleType, TEMPERATURE_COLORS, contractLabel, compareContracts } from '../../types'
 import { getRequiredTemperatureType, checkTemperatureCompatibility } from '../../utils/temperatureUtils'
 import { getApiErrorMessage } from '../../utils/apiError'
 
@@ -409,6 +411,8 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
      un message parlant de remorque. On le signale ici, à la source. /
      Vehicle types refused by a PDV already in the tour: surfaced at build time
      instead of silently emptying the contract list at scheduling. */
+  /* #43 (solution b) : droit de forcer un gabarit refusé */
+  const canForceVehicle = useAuthStore((s) => s.hasPermission('vehicle-override', 'update'))
   const blockedVehicleTypes = useMemo(() => {
     const blocked = new Map<VehicleType, string>()
     for (const stop of currentStops) {
@@ -1488,7 +1492,7 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
                     style={{ backgroundColor: 'var(--bg-primary)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
                   >
                     <option value="">-- Contrat --</option>
-                    {[...contracts].sort((a, b) => `${a.code} ${a.transporter_name}`.localeCompare(`${b.code} ${b.transporter_name}`, 'fr', { numeric: true })).map((c) => (
+                    {[...contracts].sort(compareContracts).map((c) => (
                       <option key={c.id} value={c.id}>{contractLabel(c)}</option>
                     ))}
                   </select>
@@ -1667,7 +1671,7 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
                 style={{ backgroundColor: 'var(--bg-primary)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
               >
                 <option value="">-- Transporteur --</option>
-                {[...contracts].sort((a, b) => `${a.code} ${a.transporter_name}`.localeCompare(`${b.code} ${b.transporter_name}`, 'fr', { numeric: true })).map((c) => (
+                {[...contracts].sort(compareContracts).map((c) => (
                   <option key={c.id} value={c.id}>{contractLabel(c)}</option>
                 ))}
               </select>
@@ -1794,6 +1798,10 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
             onChange={(e) => {
               const vt = e.target.value as VehicleType
               if (!vt) return
+              /* #43 (solution b) : un gabarit refusé par un PDV n'est
+                 sélectionnable qu'avec le droit dédié, après double alerte. */
+              const refus = blockedVehicleTypes.get(vt)
+              if (refus && !confirmForceVehicle(refus)) return
               setGabaritAutoPose(false)
               handleSelectVehicleType(vt, VEHICLE_TYPE_DEFAULTS[vt].capacity_eqp)
             }}
@@ -1802,7 +1810,7 @@ export function TourBuilder({ selectedDate, selectedBaseId, onDateChange, onBase
             {SELECTABLE_VEHICLE_TYPES.map((vt) => {
               const blocked = blockedVehicleTypes.get(vt)
               return (
-                <option key={vt} value={vt} disabled={!!blocked} title={blocked}>
+                <option key={vt} value={vt} disabled={!!blocked && !canForceVehicle} title={blocked}>
                   {VEHICLE_TYPE_DEFAULTS[vt].label} ({vt === selectedVehicleType ? capacityEqp : VEHICLE_TYPE_DEFAULTS[vt].capacity_eqp} EQC)
                   {blocked ? ' — refusé par un PDV du tour' : ''}
                 </option>

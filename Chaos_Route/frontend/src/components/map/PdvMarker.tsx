@@ -31,6 +31,13 @@ function zoomScale(zoom: number): number {
   return Math.max(1, 1 + (zoom - 10) * 0.12)
 }
 
+/* #76 (08/12) — Couleur du repère « gel ≤ 14:00 ». Le liseré violet de 1,5 px
+   ne se voyait pas sur l'étiquette bleu foncé d'un PDV gel (Gaetan : « sur la
+   carte, rien ne change, tous les PDV sont de la même couleur »). Fuchsia
+   épais, qui tranche sur le bleu gel comme sur le rouge « à placer ». /
+   Strong fuchsia marker for short frozen-delivery windows. */
+const GEL_SHORT_COLOR = '#d946ef'
+
 /* Cache global d'icônes pastille / Global dot icon cache */
 const iconCache = new Map<string, L.DivIcon>()
 
@@ -50,7 +57,9 @@ function makeIcon(color: string, size: number, borderWidth: number, hasPickup: b
      donc entre eux au moment de construire les tournées — d'où un liseré violet
      bien visible. / Day-only frozen delivery: a violet ring makes them easy to
      group while building tours. */
-  const anneauGel = dayGelOnly ? 'box-shadow:0 0 0 2px #8b5cf6,0 1px 4px rgba(0,0,0,.4);' : 'box-shadow:0 1px 4px rgba(0,0,0,.4);'
+  const anneauGel = dayGelOnly
+    ? `box-shadow:0 0 0 ${Math.max(3, Math.round(size / 5))}px ${GEL_SHORT_COLOR},0 0 8px 4px rgba(217,70,239,.55);`
+    : 'box-shadow:0 1px 4px rgba(0,0,0,.4);'
 
   const icon = L.divIcon({
     className: '',
@@ -84,9 +93,10 @@ function makeLabelIcon(color: string, code: string, eqp: number, hasPickup: bool
   const icon = L.divIcon({
     className: '',
     html: `<div style="position:relative;transform:translate(-50%,-50%);display:inline-block;">
-      <div style="background:${color};color:#fff;padding:${padV}px ${padH}px;border-radius:4px;font-family:system-ui,sans-serif;text-align:center;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,.5);line-height:1.2;border:1.5px solid ${dayGelOnly ? '#8b5cf6' : 'rgba(255,255,255,.6)'};">
+      <div style="background:${color};color:#fff;padding:${padV}px ${padH}px;border-radius:4px;font-family:system-ui,sans-serif;text-align:center;white-space:nowrap;box-shadow:${dayGelOnly ? `0 0 0 2px #fff,0 0 8px 3px rgba(217,70,239,.7)` : '0 1px 4px rgba(0,0,0,.5)'};line-height:1.2;border:${dayGelOnly ? `3px solid ${GEL_SHORT_COLOR}` : '1.5px solid rgba(255,255,255,.6)'};">
         <div style="font-size:${fontSize1}px;font-weight:700;">${code}</div>
         <div style="font-size:${fontSize2}px;opacity:.9;">${eqp} eqc</div>
+        ${dayGelOnly ? `<div style="margin:1px -${padH}px -${padV}px;background:${GEL_SHORT_COLOR};font-size:${fontSize2}px;font-weight:700;">gel ≤14h</div>` : ''}
       </div>${badge}
     </div>`,
     iconSize: [0, 0],
@@ -133,8 +143,8 @@ function makeMultiTempLabelIcon(
   const icon = L.divIcon({
     className: '',
     html: `<div style="position:relative;transform:translate(-50%,-50%);display:inline-block;">
-      <div style="border-radius:4px;font-family:system-ui,sans-serif;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,.5);overflow:hidden;border:1.5px solid rgba(255,255,255,.6);">
-        <div style="background:#374151;color:#fff;padding:${padV}px ${padH}px;text-align:center;font-size:${fontSize1}px;font-weight:700;line-height:1.2;">${code}</div>
+      <div style="border-radius:4px;font-family:system-ui,sans-serif;white-space:nowrap;box-shadow:${dayGelOnly ? `0 0 0 2px #fff,0 0 8px 3px rgba(217,70,239,.7)` : '0 1px 4px rgba(0,0,0,.5)'};overflow:hidden;border:${dayGelOnly ? `3px solid ${GEL_SHORT_COLOR}` : '1.5px solid rgba(255,255,255,.6)'};">
+        <div style="background:${dayGelOnly ? GEL_SHORT_COLOR : '#374151'};color:#fff;padding:${padV}px ${padH}px;text-align:center;font-size:${fontSize1}px;font-weight:700;line-height:1.2;">${code}${dayGelOnly ? ' · gel ≤14h' : ''}</div>
         <div style="display:flex;">${squaresHtml}</div>
       </div>${badge}
     </div>`,

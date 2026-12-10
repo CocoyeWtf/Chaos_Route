@@ -24,6 +24,9 @@ async def list_volumes(
     date_to: str | None = None,
     dispatch_date: str | None = None,
     base_origin_id: int | None = None,
+    # #43 — volumes embarqués dans une tournée (navette : pas d'arrêt, les
+    # volumes sont des passagers). / Volumes carried by a tour.
+    tour_id: int | None = None,
     limit: int = Query(default=500, le=5000),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
@@ -53,6 +56,8 @@ async def list_volumes(
         query = query.where(Volume.dispatch_date == dispatch_date)
     if base_origin_id is not None:
         query = query.where(Volume.base_origin_id == base_origin_id)
+    if tour_id is not None:
+        query = query.where(Volume.tour_id == tour_id)
     # Scope région via PDV : filtre explicite (sélecteur UI) + périmètre régional de
     # l'utilisateur. DOIT rester cohérent avec l'endpoint /pdvs (qui honore region_id),
     # sinon le front charge des volumes dont le PDV n'est pas dans la liste filtrée ->

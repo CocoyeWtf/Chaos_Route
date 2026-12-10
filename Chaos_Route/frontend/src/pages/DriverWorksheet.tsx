@@ -1349,7 +1349,13 @@ export default function DriverWorksheet({ detached = false }: { detached?: boole
                       {show('semi') && (
                         <td className={td} style={cellBorder}>
                           {semi || (() => {
-                            const g = gabaritImpose(stops.map((st) => pdvMap.get(st.pdv_id)))
+                            const stopPdvs = stops.map((st) => pdvMap.get(st.pdv_id))
+                            /* Rien à signaler si le gabarit déjà choisi pour la
+                               tournée est accepté par tous ses PDV (un « ⚠ Porteur »
+                               sur une tournée déjà en porteur était trompeur). */
+                            if (t.vehicle_type && stopPdvs.every((pdv) => !pdv?.allowed_vehicle_types
+                              || pdv.allowed_vehicle_types.split('|').includes(t.vehicle_type!))) return ''
+                            const g = gabaritImpose(stopPdvs)
                             return g ? (
                               <span className="font-semibold" style={{ color: 'var(--color-warning)' }}
                                 title={`Gabarit imposé par la fiche PDV : ${g.pdvs.join(', ')}`}>

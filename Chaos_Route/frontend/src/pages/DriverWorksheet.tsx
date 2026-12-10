@@ -47,6 +47,8 @@ import api from '../services/api'
 import { driverWorksOn, VEHICLE_TYPE_DEFAULTS } from '../types'
 import type { Tour, BaseLogistics, Contract, PDV, Vehicle, BaseDriver, VehicleType } from '../types'
 import VehicleTypeSwitch from '../components/tour/VehicleTypeSwitch'
+import { usePdvConsignes } from '../hooks/usePdvConsignes'
+import ConsigneFlag from '../components/tour/ConsigneFlag'
 import { confirmForceVehicle, vehicleViolationText } from '../utils/vehicleOverride'
 
 /* Journée de référence d'un chauffeur : 12 h / Driver's reference day: 12 h */
@@ -342,6 +344,9 @@ export default function DriverWorksheet({ detached = false }: { detached?: boole
     () => allTours.filter((t) => t.delivery_date === selectedDate || (!t.delivery_date && !t.departure_time)),
     [allTours, selectedDate],
   )
+
+  /* Consignes magasins du jour de prestation et du lendemain (10/12) */
+  const consignes = usePdvConsignes(selectedDate, 1)
 
   /* Affectations en attente, par tournée / Pending assignments per tour */
   const [pending, setPending] = useState<Map<number, PendingAssignment>>(new Map())
@@ -1387,7 +1392,8 @@ export default function DriverWorksheet({ detached = false }: { detached?: boole
                               <div className={`leading-tight${movable ? ' cursor-grab' : ''}`} draggable={movable && !movingStop}
                                 onDragStart={(e) => onStopDragStart(e, t, s.id, pdv?.code ?? String(s.pdv_id))}
                                 onDragEnd={() => setStopDrop(null)}>
-                                <div className="font-bold">{pdv?.code ?? `#${s.pdv_id}`}</div>
+                                <div className="font-bold">{pdv?.code ?? `#${s.pdv_id}`}
+                                <ConsigneFlag list={consignes.get(s.pdv_id)} /></div>
                                 <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{pdv?.city ?? ''}</div>
                               </div>
                             ) : null}

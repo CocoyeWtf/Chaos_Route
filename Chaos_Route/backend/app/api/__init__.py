@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from app.api import (
     aide_decision,
+    pdv_consignes,
     audit,
     auth,
     carriers,
@@ -132,3 +133,4 @@ api_router.include_router(operational_alerts.router, prefix="/alerts", tags=["al
 api_router.include_router(tickets.router, prefix="/tickets", tags=["tickets"])
 api_router.include_router(tenants.router, prefix="/tenants", tags=["tenants"])
 api_router.include_router(retention.router, prefix="/retention", tags=["retention"])
+api_router.include_router(pdv_consignes.router, prefix="/pdv-consignes", tags=["pdv-consignes"])

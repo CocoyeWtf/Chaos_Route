@@ -50,6 +50,8 @@ const RESOURCE_GROUPS: ResourceGroup[] = [
       /* #43 (solution b) : passer outre un gabarit refusé par la fiche PDV ou
          prévu pour la tournée — tracé dans l'historique. */
       { resource: 'vehicle-override', label: 'Forcer un moyen de transport non adapté' },
+      /* 10/12 : consignes magasins (travaux, créneau imposé, au plus tôt…) */
+      { resource: 'pdv-consignes', label: 'Consignes magasins' },
       { resource: 'tour-history', label: 'Historique / Synthese transport' },
       { resource: 'aide-decision', label: 'Aide a la decision' },
       { resource: 'surcharges', label: 'Surcharges' },

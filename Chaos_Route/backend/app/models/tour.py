@@ -177,6 +177,10 @@ class Tour(Base, TenantMixin):
     # migration manuelle (la migration de démarrage n'altère pas les types).
     # / Decimal scheduling priority so a tour can be slotted between two others.
     priority: Mapped[float | None] = mapped_column(Numeric(8, 2))
+    # Origine de la tournée (10/12) : None = construite à la main ; « OUTIL » =
+    # proposée par l'aide à la décision et validée par un RCAM. Sert à mesurer
+    # la part du plan de l'outil réellement adoptée. / Tour origin.
+    origin: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     # Champs opérationnels / Operational fields — datetime-local YYYY-MM-DDTHH:MM
     driver_name: Mapped[str | None] = mapped_column(String(100))

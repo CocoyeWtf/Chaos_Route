@@ -204,6 +204,8 @@ export interface Tour {
   final_pickup_duration_minutes?: number | null
   date: string
   code: string
+  /* « OUTIL » = proposée par l'aide à la décision et validée (10/12) */
+  origin?: string | null
   vehicle_type?: VehicleType
   capacity_eqp?: number
   contract_id?: number | null

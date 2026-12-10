@@ -73,6 +73,9 @@ RESOURCES = [
     # prévu pour la tournée. Un droit plutôt qu'un mot de passe partagé : on
     # sait qui a forcé. / Force a vehicle type the PDV refuses.
     "vehicle-override",
+    # Consignes magasin (10/12) : travaux, créneau imposé, livraison tardive
+    # acceptée, au plus tôt. Lues par la planification manuelle et l'optimiseur.
+    "pdv-consignes",
     # Board de tickets (#102). La ressource etait deja lue par le code
     # (`require_permission("tickets", "update")`) mais absente de cette liste :
     # aucun role ne pouvait donc la porter, et le board restait ouvert a tout

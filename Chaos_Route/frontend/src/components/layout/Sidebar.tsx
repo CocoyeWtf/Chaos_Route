@@ -74,6 +74,8 @@ const navGroups: NavGroup[] = [
       { path: '/tour-history', label: 'nav.tourHistory', icon: '📜', resource: 'tour-history' },
       { path: '/transporter-summary', label: 'nav.transporterSummary', icon: '🧾', resource: 'tour-history' },
       { path: '/aide-decision', label: 'Aide à la décision', icon: '🧠', resource: 'aide-decision' },
+      // Consignes magasins (10/12) : travaux, créneau imposé, au plus tôt…
+      { path: '/pdv-consignes', label: 'Consignes magasins', icon: '⚑', resource: 'pdv-consignes' },
       { path: '/collection-requests', label: 'Enlevements fournisseurs', icon: '🚚', resource: 'collection-requests' },
     ],
   },

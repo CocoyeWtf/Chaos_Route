@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { Volume, PDV, DistanceEntry, PdvPickupSummary, TemperatureClass } from '../../types'
 import { TEMPERATURE_COLORS, hasShortGelWindow } from '../../types'
+import { usePdvConsignes, consigneTooltip } from '../../hooks/usePdvConsignes'
 import { formatDate } from '../../utils/tourTimeUtils'
 
 /* Labels courts par type de reprise / Short labels per pickup type */
@@ -62,6 +63,8 @@ export function VolumePanel({
   lastStopPdvId, baseId, distanceIndex, pickupSummaries, tempFilters, onTempFiltersChange,
   baseFilters, onBaseFiltersChange, availableBases, groupFilter, onGroupFilterChange,
 }: VolumePanelProps) {
+  /* Consignes magasins du jour de répartition et du lendemain (10/12) */
+  const consignes = usePdvConsignes(volumes.find((v) => v.dispatch_date)?.dispatch_date ?? null, 1)
   const { t } = useTranslation()
   const [search, setSearch] = useState('')
   /* Groupe de livraison (#69) : une injection unique de volumes, livrée en deux
@@ -315,6 +318,14 @@ export function VolumePanel({
                     title={`Créneau gel court${pdv?.delivery_window_gel_start ? ` — ${pdv.delivery_window_gel_start} à ${pdv.delivery_window_gel_end ?? ''}` : ''} (pas de sas gel)`}
                   >
                     GEL {pdv?.delivery_window_gel_end ? `≤ ${pdv.delivery_window_gel_end}` : 'COURT'}
+                  </span>
+                )}
+                {/* Consigne magasin (10/12) : travaux, créneau, au plus tôt… */}
+                {(consignes.get(vol.pdv_id)?.length ?? 0) > 0 && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+                    style={{ backgroundColor: 'rgba(239,68,68,0.12)', color: 'var(--color-danger)' }}
+                    title={consigneTooltip(consignes.get(vol.pdv_id)!)}>
+                    ⚑ Consigne
                   </span>
                 )}
                 {vol.is_raq && (

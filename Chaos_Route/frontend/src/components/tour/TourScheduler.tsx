@@ -13,6 +13,8 @@ import { ChangeBaseDialog } from './ChangeBaseDialog'
 import { PooledToursPanel } from './PooledToursPanel'
 import { TEMPERATURE_TYPE_LABELS, TEMPERATURE_COLORS, TOUR_TYPE_LABELS } from '../../types'
 import VehicleTypeSwitch from './VehicleTypeSwitch'
+import { usePdvConsignes } from '../../hooks/usePdvConsignes'
+import ConsigneFlag from './ConsigneFlag'
 import { confirmForceVehicle, vehicleViolationText } from '../../utils/vehicleOverride'
 import api, { downloadPostierPlanning } from '../../services/api'
 import { CostBreakdown } from './CostBreakdown'
@@ -249,6 +251,8 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
 
   /* Expansion boites / Box expansion */
   const [expandedTourIds, setExpandedTourIds] = useState<Set<number>>(new Set())
+  /* Consignes magasins : jour de répartition et lendemain (livraison) — 10/12 */
+  const consignes = usePdvConsignes(selectedDate, 1)
   /* #43 — Contenu des navettes dépliées (volumes rattachés, sans arrêt) */
   const [navetteCargo, setNavetteCargo] = useState<Record<number, Volume[]>>({})
 
@@ -1386,6 +1390,7 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
               <span className="w-4 text-right font-mono shrink-0" style={{ color: 'var(--text-primary)' }}>{idx + 1}</span>
               <span className="font-semibold shrink-0" style={{ color: 'var(--text-primary)' }}>
                 {pdv?.code ?? `#${stop.pdv_id}`}
+                <ConsigneFlag list={consignes.get(stop.pdv_id)} />
               </span>
               <span className="truncate max-w-[120px]">— {pdv?.name ?? ''}</span>
               {/* Heures arrivée → départ / Arrival → departure times */}
@@ -2403,6 +2408,13 @@ export function TourScheduler({ selectedDate, onDateChange, embeddedMode }: Tour
                         {/* Badge véhicule (type) — largeur fixe pour alignement uniforme.
                             #133 : c'est aussi le sélecteur de gabarit (semi 54 →
                             porteur…) sans déconstruire la tournée. */}
+                        {tour.origin === 'OUTIL' && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0"
+                            style={{ backgroundColor: 'rgba(14,165,233,0.15)', color: '#0ea5e9' }}
+                            title="Tournée proposée par l'aide à la décision et validée">
+                            Outil
+                          </span>
+                        )}
                         <VehicleTypeSwitch
                           tour={tour}
                           pdvMap={pdvMap}

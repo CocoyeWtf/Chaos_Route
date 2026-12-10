@@ -54,6 +54,7 @@ const BaseReception = lazy(() => import('./pages/BaseReception'))
 const PdvDeliverySchedule = lazy(() => import('./pages/PdvDeliverySchedule'))
 const SurchargeTypes = lazy(() => import('./pages/SurchargeTypes'))
 const AideDecision = lazy(() => import('./pages/AideDecision'))
+const PdvConsignes = lazy(() => import('./pages/PdvConsignes'))
 const DetachedMap = lazy(() => import('./pages/DetachedMap'))
 const DetachedGantt = lazy(() => import('./pages/DetachedGantt'))
 const DetachedTourList = lazy(() => import('./pages/DetachedTourList'))
@@ -148,6 +149,7 @@ export default function App() {
             <Route path="/base-reception" element={<BaseReception />} />
             <Route path="/surcharge-types" element={<SurchargeTypes />} />
             <Route path="/aide-decision" element={<AideDecision />} />
+            <Route path="/pdv-consignes" element={<PdvConsignes />} />
             <Route path="/pdv-deliveries" element={<PdvDeliverySchedule />} />
             <Route path="/phone-setup" element={<PhoneSetupGuide />} />
             <Route path="/vehicles" element={<VehicleManagement />} />

@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     # demi-heure. / Deliberately generous: mobile coverage has holes.
     GPS_SILENCE_ALERT_MINUTES: int = 30
     GPS_MONITOR_INTERVAL_MINUTES: int = 5
+    # Planification shadow (10/12) : capture des journées et optimiseur en tâche de fond
+    SHADOW_AUTORUN: bool = True
 
     # Telephone non rentre sur base (#99). Distance au-dela de laquelle la
     # derniere position connue d'une tournee terminee ne peut plus passer pour

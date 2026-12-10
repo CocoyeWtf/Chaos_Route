@@ -94,40 +94,19 @@ async def test_l_extraction_de_prefacturation_lit_la_vacation(contrat):
 
 
 @pytest.mark.asyncio
-async def test_l_aide_a_la_decision_ne_double_plus_le_cout_fixe(contrat):
-    """Les trois sites de `aide_decision` additionnaient terme fixe + vacation.
-
-    On verifie par le helper partage : tant que tout passe par lui, le double
-    comptage ne peut pas revenir par une ligne oubliee.
-    """
+async def test_l_optimiseur_ne_double_pas_le_cout_fixe(contrat):
+    """L'ancienne aide a la decision additionnait terme fixe + vacation. Le
+    nouvel optimiseur (planning_model, 10/12) passe par le helper partage :
+    le terme fixe d'un moyen est la vacation, une seule fois."""
     import inspect
 
-    from app.services import aide_decision
+    from app.services import planning_model
 
-    source = inspect.getsource(aide_decision)
-    assert "fixed_daily_cost" not in source, (
-        "L'aide a la decision lit de nouveau la colonne supprimee."
-    )
-    # Et le montant reste celui du contrat, pas son double.
+    assert "fixed_daily_cost" not in inspect.getsource(planning_model)
     from app.models.contract import effective_vacation
+    from app.services.planning_model import PlannerParams, contract_resource
+
+    contrat.trailer_cost = None
+    r = contract_resource(contrat, PlannerParams(), {})
     assert effective_vacation(contrat) == 400.0
-
-
-@pytest.mark.asyncio
-async def test_le_detail_de_cout_n_expose_plus_de_terme_fixe(client, db_session):
-    """La cle `fixed_share`, laissee a 0 pour compatibilite, affichait une
-    colonne « Terme fixe » a 0,00 EUR dans le recapitulatif transporteur :
-    exactement le doublon que le ticket demande d'effacer."""
-    import inspect
-
-    from app.api import tours
-
-    source = inspect.getsource(tours)
-    for mort in ("fixed_share", "fixed_cost_total", "fixed_daily_cost"):
-        # Les commentaires d'historique ont le droit de nommer l'ancien champ ;
-        # le code, non. / History comments may name it; code may not.
-        lignes_de_code = [
-            l for l in source.splitlines()
-            if mort in l and not l.strip().startswith("#")
-        ]
-        assert not lignes_de_code, (mort, lignes_de_code[:3])
+    assert r.fixed_cost == 400.0

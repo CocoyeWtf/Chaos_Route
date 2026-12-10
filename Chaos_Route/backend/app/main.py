@@ -63,9 +63,17 @@ async def lifespan(app: FastAPI):
         interval_minutes=settings.GPS_MONITOR_INTERVAL_MINUTES,
         silence_minutes=settings.GPS_SILENCE_ALERT_MINUTES,
     ))
+    # Planification shadow (10/12) : copie cachée des journées + optimiseur v2
+    # en silence. N'écrit que dans les tables shadow. / Shadow planning loop.
+    shadow_task = None
+    if settings.SHADOW_AUTORUN:
+        from app.services.shadow_service import shadow_scheduler
+        shadow_task = asyncio.create_task(shadow_scheduler())
     yield
     retention_task.cancel()
     gps_monitor_task.cancel()
+    if shadow_task:
+        shadow_task.cancel()
 
 
 # 3C. Desactiver Swagger en production / Disable Swagger in production

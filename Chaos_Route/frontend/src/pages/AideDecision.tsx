@@ -1,803 +1,530 @@
-/* Page Aide à la Décision Niveau 1 / Decision Support Level 1 page.
-   Simulation pure : génère un plan affiché en tableau, sans créer de tours ni consommer de volumes. */
+/* Aide à la décision v2 + planification shadow (10/12) / Decision support v2.
 
-import { useState, useRef, useEffect, useCallback } from 'react'
-import * as XLSX from 'xlsx'
-import {
-  DndContext,
-  closestCenter,
-  KeyboardSensor,
-  PointerSensor,
-  useSensor,
-  useSensors,
-  type DragEndEvent,
-} from '@dnd-kit/core'
-import {
-  SortableContext,
-  useSortable,
-  verticalListSortingStrategy,
-  arrayMove,
-  sortableKeyboardCoordinates,
-} from '@dnd-kit/sortable'
-import { CSS } from '@dnd-kit/utilities'
+   Remplace l'ancienne aide à la décision (retirée : « elle ne fonctionne pas
+   bien et personne ne l'utilise »). Trois onglets :
+   - Comparaison : chaque jour, l'outil planifie en silence une copie figée des
+     volumes ; on compare ses tournées à celles des RCAM, notées avec les mêmes
+     règles, et les RCAM expliquent les écarts ;
+   - Simulation : faire planifier une journée à la demande (rien n'est créé) ;
+   - Paramètres : cycle, échéances, rotations, amplitude, heures sup, objectif. */
+
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import api from '../services/api'
 import { useApi } from '../hooks/useApi'
+import { useAuthStore } from '../stores/useAuthStore'
 import type { BaseLogistics } from '../types'
 
-/* ── Types réponse API / API response types ── */
+/* ── Types renvoyés par l'API ── */
+interface Kpis {
+  cost_total: number; cost_fixed: number; cost_km: number; cost_tax: number; cost_overtime: number; cost_hours: number
+  tours: number; resources: number; km: number; eqp_planned: number; eqp_to_plan: number | null
+  fill_rate: number | null; cost_per_eqp: number | null; loads_measured: number; on_time_rate: number | null
+  late_loads: number; late_minutes: number; violations: number
+}
+interface EvalStop { pdv_id: number; temp: string; eqp: number; arrival_label?: string | null; late_minutes?: number | null }
+interface EvalTour {
+  label: string; resource_label: string; trip: number | null; departure_label: string | null; return_label: string | null
+  km: number; eqp: number; capacity: number; fill: number | null; work_minutes: number; stops: EvalStop[]
+}
+interface Evaluation { kpis: Kpis; tours: EvalTour[]; violations: { tour: string; type: string; text: string }[]; resources: { label: string; tours: number; work_minutes: number; overtime_minutes: number; amplitude_minutes: number | null; cost: number }[] }
+interface DayRow {
+  dispatch_date: string; base_id: number; snapshot_id: number; volume_count: number; total_eqp: number; captured_at: string
+  run: null | { id: number; status: string; error: string | null; kpis: Kpis | null; duration_seconds: number | null }
+}
+interface PdvRow {
+  pdv_id: number; pdv_code: string; pdv_name: string; temp: string; eqp: number
+  rcam_tour: string | null; rcam_arrival: string | null; rcam_late: number | null
+  outil_tour: string | null; outil_arrival: string | null; outil_late: number | null
+  same_group: boolean; consignes: string[]
+}
+interface Gap { subject: string; kind: string; text: string }
+interface Note { id: number; subject: string | null; reason_code: string; reason: string; comment: string | null; author: string | null; created_at: string }
+interface Compare {
+  run_id: number; warnings: string[]; dropped: { pdv_id: number; temp: string; eqp: number; reason: string }[]
+  rcam: Evaluation; outil: Evaluation; pdvs: PdvRow[]; gaps: Gap[]; notes: Note[]; rcam_unscheduled: number
+}
+type Params = Record<string, number | string | boolean>
 
-interface SuggestedStop {
-  sequence_order: number
-  pdv_id: number
-  pdv_code: string
-  pdv_name: string
-  pdv_city: string | null
-  eqp_count: number
-  weight_kg: number
-  nb_colis: number
-  has_sas: boolean
-  arrival_time: string | null
-  departure_time: string | null
-  distance_from_previous_km: number
-  duration_from_previous_minutes: number
-  deadline: string | null
-  warnings: string[]
+const INPUT = { backgroundColor: 'var(--bg-primary)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }
+const today = () => new Date().toISOString().slice(0, 10)
+const shift = (iso: string, n: number) => { const [y, m, d] = iso.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10) }
+const eur = (v: number | null | undefined) => v == null ? '—' : `${Math.round(v).toLocaleString('fr-FR')} €`
+const pct = (v: number | null | undefined) => v == null ? '—' : `${Math.round(v * 100)} %`
+const hm = (m: number | null | undefined) => m == null ? '—' : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}`
+const dmy = (iso: string) => iso.split('-').reverse().join('/')
+function err(e: unknown): string {
+  const d = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+  return typeof d === 'string' ? d : 'Erreur'
 }
 
-interface SuggestedContract {
-  contract_id: number
-  contract_code: string
-  transporter_name: string
-  vehicle_code: string | null
-  vehicle_name: string | null
-  vehicle_type: string | null
-  temperature_type: string | null
-  capacity_eqp: number
-  has_tailgate: boolean
-  tailgate_type: string | null
-  score: number
-  fill_rate_pct: number
+/* Libellés et aide des paramètres / Parameter labels and help */
+const PARAM_DEFS: { key: string; label: string; help: string; group: string; options?: [string, string][] }[] = [
+  { key: 'objective', label: 'Objectif', group: 'Objectif', help: 'Coût minimum, ou moins de moyens (quand ils manquent), ou au plus tôt.', options: [['cost', 'Coût minimum'], ['vehicles', 'Moins de moyens'], ['punctuality', 'Au plus tôt']] },
+  { key: 'vehicle_penalty', label: 'Pénalité par moyen (€)', group: 'Objectif', help: 'Objectif « moins de moyens » : coût ajouté à chaque moyen utilisé.' },
+  { key: 'early_cost_per_hour', label: 'Coût du retard sur « au plus tôt » (€/h)', group: 'Objectif', help: 'Objectif « au plus tôt » et consignes « au plus tôt ».' },
+  { key: 'late_cost_per_minute', label: 'Pénalité de retard CDC (€/min)', group: 'Objectif', help: 'Au-delà de l’échéance 06:00 / 09:00.' },
+  { key: 'deadline_day_offset', label: 'Livraison au plus tard à A+', group: 'Cahier des charges', help: 'Jour C = jour de commande A (date de répartition) + n (cycle normal : 2).' },
+  { key: 'prep_start_day_offset', label: 'Début de préparation à A+', group: 'Base', help: '1 = jour B (cycle normal) ; 0 = avance de phase dès le jour A.' },
+  { key: 'prep_start_time', label: 'Heure de début de préparation', group: 'Base', help: 'Ouverture de la base (souvent 05:00 ou 06:00).' },
+  { key: 'sas_deadline', label: 'Échéance PDV avec SAS', group: 'Cahier des charges', help: 'Heure limite le jour C.' },
+  { key: 'non_sas_deadline', label: 'Échéance PDV sans SAS', group: 'Cahier des charges', help: 'Heure limite le jour C.' },
+  { key: 'late_tolerance_minutes', label: 'Retard maximum toléré (min)', group: 'Cahier des charges', help: 'Au-delà, le PDV est déclaré non livrable plutôt que livré en retard.' },
+  { key: 'release_offset_minutes', label: 'Délai minimal arrivée des volumes → prêts (min)', group: 'Base', help: 'Délai plancher après l’heure de répartition.' },
+  { key: 'loading_minutes', label: 'Chargement avant départ (min)', group: 'Base', help: 'À chaque rotation.' },
+  { key: 'max_trips', label: 'Rotations maximum par moyen', group: 'Moyens et chauffeurs', help: 'Faire tourner les moyens : le terme fixe n’est payé qu’une fois.' },
+  { key: 'max_trip_minutes', label: 'Durée maximum d’une tournée (min)', group: 'Moyens et chauffeurs', help: 'Règle des 10 h de l’ordonnancement.' },
+  { key: 'normal_work_minutes', label: 'Journée normale (min)', group: 'Moyens et chauffeurs', help: 'Au-delà : heures supplémentaires.' },
+  { key: 'overtime_cost_per_hour', label: 'Coût d’une heure sup (€/h)', group: 'Moyens et chauffeurs', help: 'Si le contrat n’a pas de coût horaire.' },
+  { key: 'max_amplitude_minutes', label: 'Amplitude maximum (min)', group: 'Moyens et chauffeurs', help: 'Limite légale, jamais dépassée.' },
+  { key: 'include_own_fleet', label: 'Utiliser le parc propre', group: 'Parc propre', help: 'Chauffeurs base ; à activer quand ses coûts sont validés.' },
+  { key: 'own_cost_per_km', label: 'Parc propre : coût au km (€)', group: 'Parc propre', help: '' },
+  { key: 'own_driver_cost_per_hour', label: 'Parc propre : coût horaire chauffeur (€)', group: 'Parc propre', help: '' },
+  { key: 'own_capacity_eqp', label: 'Parc propre : capacité (EQC)', group: 'Parc propre', help: '' },
+  { key: 'time_limit_seconds', label: 'Temps de calcul (s)', group: 'Calcul', help: 'Plus long = meilleur résultat.' },
+  { key: 'plan_tolerance_minutes', label: 'Tolérance « respect du plan » (min)', group: 'Calcul', help: 'Pour le taux de respect du plan de tour.' },
+]
+
+function KpiTable({ a, b, labelA, labelB }: { a: Kpis; b?: Kpis; labelA: string; labelB?: string }) {
+  const lines: [string, (k: Kpis) => string, (k: Kpis) => number | null, boolean][] = [
+    ['Coût total', (k) => eur(k.cost_total), (k) => k.cost_total, true],
+    ['dont termes fixes', (k) => eur(k.cost_fixed), (k) => k.cost_fixed, true],
+    ['dont km + carburant', (k) => eur(k.cost_km), (k) => k.cost_km, true],
+    ['dont taxe km', (k) => eur(k.cost_tax), (k) => k.cost_tax, true],
+    ['dont heures sup / heures', (k) => eur(k.cost_overtime + k.cost_hours), (k) => k.cost_overtime + k.cost_hours, true],
+    ['Coût par EQC', (k) => k.cost_per_eqp == null ? '—' : `${k.cost_per_eqp.toFixed(2)} €`, (k) => k.cost_per_eqp, true],
+    ['Tournées', (k) => String(k.tours), (k) => k.tours, true],
+    ['Moyens utilisés', (k) => String(k.resources), (k) => k.resources, true],
+    ['Km', (k) => k.km.toLocaleString('fr-FR'), (k) => k.km, true],
+    ['Remplissage', (k) => pct(k.fill_rate), (k) => k.fill_rate, false],
+    ['EQC planifiés', (k) => `${k.eqp_planned}${k.eqp_to_plan != null ? ` / ${k.eqp_to_plan}` : ''}`, (k) => k.eqp_planned, false],
+    ['À l’heure (CDC)', (k) => k.on_time_rate == null ? '—' : `${pct(k.on_time_rate)} (${k.loads_measured})`, (k) => k.on_time_rate, false],
+    ['Livraisons en retard', (k) => `${k.late_loads} (${k.late_minutes} min)`, (k) => k.late_loads, true],
+    ['Infractions', (k) => String(k.violations), (k) => k.violations, true],
+  ]
+  return (
+    <table className="text-xs border-separate" style={{ borderSpacing: 0 }}>
+      <thead><tr style={{ color: 'var(--text-muted)' }}>
+        <th className="text-left px-2 py-1">Indicateur</th><th className="text-right px-2 py-1">{labelA}</th>
+        {b && <><th className="text-right px-2 py-1">{labelB}</th><th className="text-right px-2 py-1">Écart</th></>}
+      </tr></thead>
+      <tbody>
+        {lines.map(([label, fmt, num, lowerIsBetter]) => {
+          const va = num(a), vb = b ? num(b) : null
+          const d = va != null && vb != null ? vb - va : null
+          const good = d == null || d === 0 ? null : (lowerIsBetter ? d < 0 : d > 0)
+          return (
+            <tr key={label}>
+              <td className="px-2 py-0.5" style={{ color: 'var(--text-secondary)' }}>{label}</td>
+              <td className="px-2 py-0.5 text-right font-semibold">{fmt(a)}</td>
+              {b && <>
+                <td className="px-2 py-0.5 text-right font-semibold">{fmt(b)}</td>
+                <td className="px-2 py-0.5 text-right font-bold" style={{ color: good == null ? 'var(--text-muted)' : good ? 'var(--color-success)' : 'var(--color-danger)' }}>
+                  {d == null || d === 0 ? '=' : `${d > 0 ? '+' : ''}${Math.abs(d) < 1 && d !== 0 ? d.toFixed(2) : Math.round(d).toLocaleString('fr-FR')}`}
+                </td>
+              </>}
+            </tr>
+          )
+        })}
+      </tbody>
+    </table>
+  )
 }
 
-interface SuggestedTour {
-  tour_number: number
-  contract: SuggestedContract | null
-  stops: SuggestedStop[]
-  total_eqp: number
-  total_weight_kg: number
-  total_km: number
-  total_cost: number
-  departure_time: string | null
-  return_time: string | null
-  total_duration_minutes: number
-  warnings: string[]
+function ToursList({ ev, title, selected, onToggle }: { ev: Evaluation; title: string; selected?: Set<string>; onToggle?: (label: string) => void }) {
+  return (
+    <div className="flex-1 min-w-[320px]">
+      <div className="text-sm font-bold mb-1">{title} — {ev.tours.length} tournée(s)</div>
+      <div className="flex flex-col gap-1 max-h-[420px] overflow-auto">
+        {ev.tours.map((t) => (
+          <div key={t.label} className="rounded border p-1.5 text-[11px]" style={{ borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-primary)' }}>
+            <div className="flex justify-between gap-2">
+              <span className="font-bold">
+                {onToggle && <input type="checkbox" className="mr-1 accent-orange-500 align-middle" checked={!!selected?.has(t.label)} onChange={() => onToggle(t.label)} />}
+                {t.label} · {t.resource_label}{t.trip ? ` · rotation ${t.trip}` : ''}
+              </span>
+              <span style={{ color: t.fill != null && t.fill < 0.7 ? 'var(--color-danger)' : 'var(--text-secondary)' }}>
+                {t.eqp}/{t.capacity} EQC · {t.km} km
+              </span>
+            </div>
+            <div style={{ color: 'var(--text-muted)' }}>
+              Départ {t.departure_label?.slice(5) ?? 'non ordonnancée'} → retour {t.return_label?.slice(5) ?? '—'} ({hm(t.work_minutes)})
+            </div>
+            <div className="mt-0.5">
+              {t.stops.map((s, i) => (
+                <span key={i} className="mr-2" style={{ color: (s.late_minutes ?? 0) > 0 ? 'var(--color-danger)' : 'var(--text-secondary)' }}
+                  title={s.arrival_label ?? ''}>
+                  {i + 1}. #{s.pdv_id} {s.temp} {s.eqp}{s.arrival_label ? ` @${s.arrival_label.slice(11)}` : ''}{(s.late_minutes ?? 0) > 0 ? ` (+${s.late_minutes}′)` : ''}
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
 }
-
-interface UnassignedPDV {
-  pdv_id: number
-  pdv_code: string
-  pdv_name: string
-  pdv_city: string | null
-  eqp_count: number
-  reason: string
-}
-
-interface AideDecisionSummary {
-  total_tours: number
-  total_eqp: number
-  total_weight_kg: number
-  total_km: number
-  total_cost: number
-  avg_fill_rate_pct: number
-}
-
-interface AideDecisionResponse {
-  dispatch_date: string
-  base_origin_id: number
-  base_name: string
-  temperature_class: string
-  tours: SuggestedTour[]
-  unassigned_pdvs: UnassignedPDV[]
-  summary: AideDecisionSummary
-  warnings: string[]
-}
-
-/* ── Helpers ── */
-
-function formatDuration(minutes: number): string {
-  const h = Math.floor(minutes / 60)
-  const m = minutes % 60
-  return h > 0 ? `${h}h${m.toString().padStart(2, '0')}` : `${m}min`
-}
-
-function fillRateColor(rate: number): string {
-  if (rate >= 85) return 'var(--color-success, #22c55e)'
-  if (rate >= 60) return 'var(--color-primary)'
-  return 'var(--color-danger, #ef4444)'
-}
-
-/* ── Critères d'optimisation / Optimization criteria ── */
-
-const CRITERIA_META: Record<string, { label: string; description: string }> = {
-  cost: { label: 'Cout', description: 'Minimiser le cout total' },
-  punctuality: { label: 'Ponctualite', description: 'Minimiser les retards' },
-  fill_rate: { label: 'Remplissage', description: 'Maximiser le remplissage' },
-  num_tours: { label: 'Nb tours', description: 'Minimiser les vehicules' },
-}
-
-const RANK_LABELS = ['1er', '2e', '3e', '4e']
-
-/* ── Composant principal / Main component ── */
 
 export default function AideDecision() {
+  const canUpdate = useAuthStore((s) => s.hasPermission('aide-decision', 'update'))
+  const canCreateTours = useAuthStore((s) => s.hasPermission('tour-planning', 'create'))
   const { data: bases } = useApi<BaseLogistics>('/bases')
+  const [tab, setTab] = useState<'shadow' | 'simulation' | 'params'>('shadow')
+  const [baseId, setBaseId] = useState<number | ''>('')
+  const [day, setDay] = useState(today())
+  const baseMap = useMemo(() => new Map(bases.map((b) => [b.id, b])), [bases])
 
-  /* Filtres / Filters */
-  const [dispatchDate, setDispatchDate] = useState(() => {
-    const d = new Date()
-    return d.toISOString().slice(0, 10)
-  })
-  const [baseOriginId, setBaseOriginId] = useState<number | ''>('')
-  const [temperatureClass, setTemperatureClass] = useState('SEC')
-  const [level, setLevel] = useState<1 | 2>(1)
-  const [timeLimitSeconds, setTimeLimitSeconds] = useState(30)
-  const [optimizationPriorities, setOptimizationPriorities] = useState([
-    'cost', 'punctuality', 'fill_rate', 'num_tours',
-  ])
+  /* ── Shadow ── */
+  const [days, setDays] = useState<DayRow[]>([])
+  const [cmp, setCmp] = useState<Compare | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [reasons, setReasons] = useState<{ code: string; label: string }[]>([])
+  const [noteFor, setNoteFor] = useState<string | null>(null)
+  const [noteReason, setNoteReason] = useState('')
+  const [noteText, setNoteText] = useState('')
 
-  /* DnD sensors */
-  const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
-  )
-
-  const handleDragEnd = useCallback((event: DragEndEvent) => {
-    const { active, over } = event
-    if (!over || active.id === over.id) return
-    setOptimizationPriorities((prev) => {
-      const oldIndex = prev.indexOf(active.id as string)
-      const newIndex = prev.indexOf(over.id as string)
-      if (oldIndex === -1 || newIndex === -1) return prev
-      return arrayMove(prev, oldIndex, newIndex)
-    })
+  const loadDays = useCallback(async () => {
+    const { data } = await api.get<DayRow[]>('/aide-decision/shadow/days', { params: { date_from: shift(today(), -21), date_to: shift(today(), 2) } })
+    setDays(data)
   }, [])
+  useEffect(() => { loadDays().catch(() => setDays([])) }, [loadDays])
+  useEffect(() => { api.get('/aide-decision/shadow/reasons').then((r) => setReasons(r.data)).catch(() => {}) }, [])
 
-  /* Timer pour Niveau 2 / Timer for Level 2 */
-  const [elapsedSeconds, setElapsedSeconds] = useState(0)
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current)
-    }
-  }, [])
-
-  /* Résultat / Result */
-  const [result, setResult] = useState<AideDecisionResponse | null>(null)
-
-  /* Export Excel de la simulation affichée (#42) : une feuille « Tours » avec
-     une ligne par tournée suggérée, une feuille « Arrêts » avec le détail point
-     de vente par point de vente, et une feuille des points de vente non placés —
-     c'est souvent celle-là qui déclenche une décision. /
-     Excel export of the displayed simulation: tours, stops, and — often the most
-     useful — the PDVs that could not be placed. */
-  const exportSimulation = useCallback(() => {
-    if (!result) return
-    const wb = XLSX.utils.book_new()
-
-    const lignesTours = result.tours.map((tr) => ({
-      'Tour': tr.tour_number,
-      'Contrat': tr.contract?.contract_code ?? '',
-      'Transporteur': tr.contract?.transporter_name ?? '',
-      'Véhicule': tr.contract?.vehicle_type ?? '',
-      'Arrêts': tr.stops.length,
-      'EQC': tr.total_eqp,
-      'Poids (kg)': tr.total_weight_kg,
-      'Km': tr.total_km,
-      'Coût (€)': tr.total_cost,
-      'Départ': tr.departure_time ?? '',
-      'Retour': tr.return_time ?? '',
-      'Durée (min)': tr.total_duration_minutes,
-      'Avertissements': tr.warnings.join(' ; '),
-    }))
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(lignesTours), 'Tours')
-
-    const lignesArrets = result.tours.flatMap((tr) =>
-      tr.stops.map((st, i) => ({
-        'Tour': tr.tour_number,
-        'Ordre': i + 1,
-        'PDV': st.pdv_code,
-        'Nom': st.pdv_name,
-        'Ville': st.pdv_city ?? '',
-        'EQC': st.eqp_count,
-        'Arrivée': st.arrival_time ?? '',
-        'Départ': st.departure_time ?? '',
-        'Km depuis précédent': st.distance_from_previous_km ?? '',
-      })),
-    )
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(lignesArrets), 'Arrêts')
-
-    if (result.unassigned_pdvs.length > 0) {
-      const lignesNonPlaces = result.unassigned_pdvs.map((p) => ({
-        'PDV': p.pdv_code,
-        'Nom': p.pdv_name,
-        'Ville': p.pdv_city ?? '',
-        'EQC': p.eqp_count,
-        'Raison': p.reason,
-      }))
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(lignesNonPlaces), 'Non placés')
-    }
-
-    const nom = `aide_decision_${result.dispatch_date}_${result.base_name}_${result.temperature_class}`
-      .replace(/[^a-zA-Z0-9_-]/g, '_')
-    XLSX.writeFile(wb, `${nom}.xlsx`)
-  }, [result])
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  /* Lignes dépliées / Expanded rows */
-  const [expandedTours, setExpandedTours] = useState<Set<number>>(new Set())
-
-  const toggleExpand = (tourNumber: number) => {
-    setExpandedTours((prev) => {
-      const next = new Set(prev)
-      if (next.has(tourNumber)) next.delete(tourNumber)
-      else next.add(tourNumber)
-      return next
-    })
-  }
-
-  const expandAll = () => {
-    if (!result) return
-    if (expandedTours.size === result.tours.length) {
-      setExpandedTours(new Set())
-    } else {
-      setExpandedTours(new Set(result.tours.map((t) => t.tour_number)))
-    }
-  }
-
-  /* Générer la simulation / Generate simulation */
-  const handleGenerate = async () => {
-    if (!dispatchDate || !baseOriginId) return
-    setLoading(true)
-    setError(null)
-    setResult(null)
-    setExpandedTours(new Set())
-
-    // Timer pour Niveau 2
-    setElapsedSeconds(0)
-    if (timerRef.current) clearInterval(timerRef.current)
-    if (level === 2) {
-      timerRef.current = setInterval(() => {
-        setElapsedSeconds((s) => s + 1)
-      }, 1000)
-    }
-
+  const loadCompare = useCallback(async (d: string, b: number) => {
+    setCmp(null); setMsg(null); setBusy('compare')
     try {
-      const { data } = await api.post<AideDecisionResponse>('/aide-decision/generate', {
-        dispatch_date: dispatchDate,
-        base_origin_id: baseOriginId,
-        temperature_class: temperatureClass,
-        level,
-        time_limit_seconds: timeLimitSeconds,
-        optimization_priorities: level === 2 ? optimizationPriorities : undefined,
-      })
-      setResult(data)
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Erreur inconnue'
-      setError(msg)
-    } finally {
-      setLoading(false)
-      if (timerRef.current) {
-        clearInterval(timerRef.current)
-        timerRef.current = null
-      }
-    }
+      const { data } = await api.get<Compare>('/aide-decision/shadow/compare', { params: { dispatch_date: d, base_id: b } })
+      setCmp(data)
+    } catch (e) {
+      setMsg(err(e))
+    } finally { setBusy(null) }
+  }, [])
+  useEffect(() => { if (tab === 'shadow' && baseId !== '') loadCompare(day, baseId) }, [tab, day, baseId, loadCompare])
+
+  const runShadow = async () => {
+    if (baseId === '') return
+    setBusy('run'); setMsg('Calcul en cours (jusqu’à une minute)…')
+    try {
+      const { data } = await api.post('/aide-decision/shadow/run', { dispatch_date: day, base_id: baseId }, { timeout: 300000 })
+      setMsg(data.status === 'DONE' ? null : `Échec : ${data.error}`)
+      await loadDays()
+      await loadCompare(day, baseId)
+    } catch (e) { setMsg(err(e)) } finally { setBusy(null) }
   }
+  const capture = async () => {
+    if (baseId === '') return
+    setBusy('snap')
+    try {
+      const { data } = await api.post('/aide-decision/shadow/snapshot', { dispatch_date: day, base_id: baseId })
+      setMsg(`Copie prise : ${data.volume_count} volumes, ${data.total_eqp} EQC.`)
+      await loadDays()
+    } catch (e) { setMsg(err(e)) } finally { setBusy(null) }
+  }
+  const addNote = async () => {
+    if (!noteReason || baseId === '' || !cmp) return
+    await api.post('/aide-decision/shadow/notes', { dispatch_date: day, base_id: baseId, run_id: cmp.run_id, subject: noteFor, reason_code: noteReason, comment: noteText || null })
+    setNoteFor(null); setNoteReason(''); setNoteText('')
+    await loadCompare(day, baseId as number)
+  }
+
+  /* ── Simulation ── */
+  const [simObjective, setSimObjective] = useState('cost')
+  const [simTrips, setSimTrips] = useState(2)
+  const [simUnassigned, setSimUnassigned] = useState(true)
+  const [sim, setSim] = useState<{ plan: { tours: { label: string }[]; dropped: { pdv_id: number; temp: string; eqp: number; reason: string }[]; warnings: string[]; status: string }; evaluation: Evaluation | null } | null>(null)
+  /* Valider des tournées de l'outil : elles deviennent de vraies tournées
+     (ordonnancement, feuille de travail, postier, poste de garde) ; le reste
+     reste à planifier à la main. */
+  const [picked, setPicked] = useState<Set<string>>(new Set())
+  const [adoptResult, setAdoptResult] = useState<{ label: string; status: string; code?: string; detail?: string; departure?: string }[] | null>(null)
+  const togglePick = (l: string) => setPicked((prev) => { const n = new Set(prev); if (n.has(l)) n.delete(l); else n.add(l); return n })
+  const adopt = async (all: boolean) => {
+    if (!sim || baseId === '') return
+    const tours = sim.plan.tours.filter((t) => all || picked.has(t.label))
+    if (tours.length === 0) return
+    if (!window.confirm(`Créer ${tours.length} tournée(s) dans la planification réelle ? Elles suivront le cycle normal (ordonnancement, feuille de travail, postier).`)) return
+    setBusy('adopt')
+    try {
+      const { data } = await api.post('/aide-decision/adopt', { dispatch_date: day, base_id: baseId, tours }, { timeout: 300000 })
+      setAdoptResult(data.results)
+      setPicked(new Set())
+    } catch (e) { setMsg(err(e)) } finally { setBusy(null) }
+  }
+
+  const simulate = async () => {
+    if (baseId === '') return
+    setBusy('sim'); setSim(null); setMsg(null); setAdoptResult(null); setPicked(new Set())
+    try {
+      const { data } = await api.post('/aide-decision/simulate', {
+        dispatch_date: day, base_id: baseId, only_unassigned: simUnassigned,
+        overrides: { objective: simObjective, max_trips: simTrips },
+      }, { timeout: 300000 })
+      setSim(data)
+    } catch (e) { setMsg(err(e)) } finally { setBusy(null) }
+  }
+
+  /* ── Paramètres ── */
+  const [params, setParams] = useState<Params | null>(null)
+  const [defaults, setDefaults] = useState<Params>({})
+  const [paramsMsg, setParamsMsg] = useState<string | null>(null)
+  useEffect(() => {
+    if (tab !== 'params' || params) return
+    api.get('/aide-decision/params').then((r) => { setParams(r.data.values); setDefaults(r.data.defaults) }).catch(() => {})
+  }, [tab, params])
+  const saveParams = async () => {
+    if (!params) return
+    try {
+      const { data } = await api.put('/aide-decision/params', params)
+      setParams(data.values); setParamsMsg('Paramètres enregistrés.')
+    } catch (e) { setParamsMsg(err(e)) }
+  }
+
+  const tabBtn = (k: typeof tab, label: string) => (
+    <button onClick={() => setTab(k)} className="px-3 py-1.5 rounded-lg text-sm font-semibold border"
+      style={{ backgroundColor: tab === k ? 'rgba(249,115,22,0.12)' : 'var(--bg-tertiary)', borderColor: tab === k ? 'var(--color-primary)' : 'var(--border-color)', color: tab === k ? 'var(--color-primary)' : 'var(--text-secondary)' }}>
+      {label}
+    </button>
+  )
+  const box = { borderColor: 'var(--border-color)', backgroundColor: 'var(--bg-secondary)' }
 
   return (
-    <div className="p-4 space-y-4">
-      {/* Titre / Title */}
-      <h1 className="text-xl font-bold" style={{ color: 'var(--text-primary)' }}>
-        Aide à la décision
-      </h1>
-      <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
-        Simulation de construction de tournées — aucune donnée modifiée
-      </p>
-
-      {/* Filtres / Filters */}
-      <div className="flex flex-wrap items-end gap-3">
+    <div className="flex flex-col gap-3" style={{ color: 'var(--text-primary)' }}>
+      <div className="flex items-end justify-between gap-3 flex-wrap">
         <div>
-          <label className="block text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>
-            Date dispatch
-          </label>
-          <input
-            type="date"
-            value={dispatchDate}
-            onChange={(e) => setDispatchDate(e.target.value)}
-            className="px-3 py-1.5 rounded border text-sm"
-            style={{
-              backgroundColor: 'var(--bg-secondary)',
-              borderColor: 'var(--border-color)',
-              color: 'var(--text-primary)',
-            }}
-          />
-        </div>
-
-        <div>
-          <label className="block text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>
-            Base d'origine
-          </label>
-          <select
-            value={baseOriginId}
-            onChange={(e) => setBaseOriginId(e.target.value ? Number(e.target.value) : '')}
-            className="px-3 py-1.5 rounded border text-sm"
-            style={{
-              backgroundColor: 'var(--bg-secondary)',
-              borderColor: 'var(--border-color)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            <option value="">-- Sélectionner --</option>
-            {bases.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.code} — {b.name}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div>
-          <label className="block text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>
-            Température
-          </label>
-          <select
-            value={temperatureClass}
-            onChange={(e) => setTemperatureClass(e.target.value)}
-            className="px-3 py-1.5 rounded border text-sm"
-            style={{
-              backgroundColor: 'var(--bg-secondary)',
-              borderColor: 'var(--border-color)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            <option value="SEC">SEC</option>
-            <option value="FRAIS">FRAIS</option>
-            <option value="GEL">GEL</option>
-          </select>
-        </div>
-
-        <div>
-          <label className="block text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>
-            Niveau
-          </label>
-          <select
-            value={level}
-            onChange={(e) => setLevel(Number(e.target.value) as 1 | 2)}
-            className="px-3 py-1.5 rounded border text-sm"
-            style={{
-              backgroundColor: 'var(--bg-secondary)',
-              borderColor: 'var(--border-color)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            <option value={1}>N1 — Rapide (~1s)</option>
-            <option value={2}>N2 — Optimisé (~30s)</option>
-          </select>
-        </div>
-
-        {level === 2 && (
-          <div>
-            <label className="block text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>
-              Limite (s)
-            </label>
-            <input
-              type="number"
-              min={5}
-              max={120}
-              value={timeLimitSeconds}
-              onChange={(e) => setTimeLimitSeconds(Math.max(5, Math.min(120, Number(e.target.value))))}
-              className="px-3 py-1.5 rounded border text-sm w-20"
-              style={{
-                backgroundColor: 'var(--bg-secondary)',
-                borderColor: 'var(--border-color)',
-                color: 'var(--text-primary)',
-              }}
-            />
-          </div>
-        )}
-
-        <button
-          onClick={handleGenerate}
-          disabled={loading || !dispatchDate || !baseOriginId}
-          className="px-4 py-1.5 rounded text-sm font-semibold text-white transition-colors disabled:opacity-50"
-          style={{ backgroundColor: 'var(--color-primary)' }}
-        >
-          {loading
-            ? level === 2
-              ? `Optimisation... ${elapsedSeconds}s`
-              : 'Calcul en cours...'
-            : 'Générer'}
-        </button>
-      </div>
-
-      {/* Priorités d'optimisation N2 / Optimization priorities N2 */}
-      {level === 2 && (
-        <div>
-          <label className="block text-xs mb-1.5" style={{ color: 'var(--text-secondary)' }}>
-            Priorites d'optimisation
-          </label>
-          <div
-            className="rounded border p-1 w-full max-w-md"
-            style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
-          >
-            <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-              <SortableContext items={optimizationPriorities} strategy={verticalListSortingStrategy}>
-                {optimizationPriorities.map((key, idx) => (
-                  <SortableCriterion key={key} id={key} rank={RANK_LABELS[idx]} meta={CRITERIA_META[key]} />
-                ))}
-              </SortableContext>
-            </DndContext>
-          </div>
-          <p className="text-[10px] mt-1" style={{ color: 'var(--text-muted)' }}>
-            Glisser pour reordonner
+          <h1 className="text-2xl font-bold">Aide à la décision</h1>
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+            L’optimiseur planifie chaque jour une copie cachée des volumes ; ses tournées sont comparées à celles des RCAM avec les mêmes règles. Rien n’est créé dans la planification.
           </p>
         </div>
-      )}
-
-      {/* Erreur / Error */}
-      {error && (
-        <div
-          className="p-3 rounded border text-sm"
-          style={{ backgroundColor: 'rgba(239,68,68,0.1)', borderColor: 'var(--color-danger, #ef4444)', color: 'var(--color-danger, #ef4444)' }}
-        >
-          {error}
+        <div className="flex items-end gap-2">
+          <div>
+            <label className="block text-xs font-semibold mb-1" style={{ color: 'var(--text-muted)' }}>Date de répartition</label>
+            <input type="date" value={day} onChange={(e) => setDay(e.target.value)} className="px-3 py-1.5 rounded-lg border text-sm" style={INPUT} />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1" style={{ color: 'var(--text-muted)' }}>Base</label>
+            <select value={baseId} onChange={(e) => setBaseId(e.target.value ? Number(e.target.value) : '')} className="px-3 py-1.5 rounded-lg border text-sm" style={INPUT}>
+              <option value="">Choisir…</option>
+              {bases.map((b) => <option key={b.id} value={b.id}>{b.code} — {b.name}</option>)}
+            </select>
+          </div>
         </div>
-      )}
+      </div>
+      <div className="flex gap-2">{tabBtn('shadow', 'Comparaison outil / RCAM')}{tabBtn('simulation', 'Simulation')}{tabBtn('params', 'Paramètres')}</div>
+      {msg && <div className="text-sm" style={{ color: busy ? 'var(--text-secondary)' : 'var(--color-danger)' }}>{msg}</div>}
 
-      {/* Warnings globaux / Global warnings */}
-      {result && result.warnings.length > 0 && (
-        <div
-          className="p-3 rounded border text-sm space-y-1"
-          style={{ backgroundColor: 'rgba(234,179,8,0.1)', borderColor: '#eab308', color: '#eab308' }}
-        >
-          {result.warnings.map((w, i) => (
-            <div key={i}>{w}</div>
-          ))}
-        </div>
-      )}
-
-      {/* Résultat — Tableau des tours / Result — Tours table */}
-      {result && result.tours.length > 0 && (
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Tours suggérés — {result.base_name} — {result.temperature_class} — {result.dispatch_date}
-            </h2>
-            <div className="flex items-center gap-2">
-              {/* Export de la simulation (#42). Il part du résultat affiché plutôt
-                  que d'interroger le serveur : relancer le calcul renverrait une
-                  proposition potentiellement différente de celle qu'on a sous les
-                  yeux, ce qui n'aurait aucun sens pour un export. /
-                  Exports what is on screen: re-running the simulation could
-                  return a different plan than the one being looked at. */}
-              <button
-                onClick={exportSimulation}
-                className="text-xs px-2 py-1 rounded font-semibold"
-                style={{ color: '#fff', backgroundColor: 'var(--color-success)' }}
-                title="Exporter la simulation affichée en Excel"
-              >
-                Export Excel
-              </button>
-              <button
-                onClick={expandAll}
-                className="text-xs px-2 py-1 rounded"
-                style={{ color: 'var(--color-primary)', backgroundColor: 'var(--bg-tertiary)' }}
-              >
-                {expandedTours.size === result.tours.length ? 'Tout replier' : 'Tout déplier'}
-              </button>
-            </div>
+      {tab === 'shadow' && (
+        <div className="flex gap-3 items-start">
+          {/* Journées capturées */}
+          <div className="w-[300px] shrink-0 rounded-lg border p-2 max-h-[75vh] overflow-auto" style={box}>
+            <div className="text-sm font-bold mb-1">Journées capturées</div>
+            {days.length === 0 && <div className="text-xs" style={{ color: 'var(--text-muted)' }}>Aucune copie encore. Elles sont prises automatiquement toutes les 15 minutes.</div>}
+            {days.map((d) => {
+              const sel = d.dispatch_date === day && d.base_id === baseId
+              return (
+                <button key={`${d.dispatch_date}-${d.base_id}`} onClick={() => { setDay(d.dispatch_date); setBaseId(d.base_id) }}
+                  className="w-full text-left rounded border px-2 py-1 mb-1 text-xs"
+                  style={{ borderColor: sel ? 'var(--color-primary)' : 'var(--border-color)', backgroundColor: sel ? 'rgba(249,115,22,0.08)' : 'transparent' }}>
+                  <div className="flex justify-between"><b>{dmy(d.dispatch_date)} · {baseMap.get(d.base_id)?.code ?? d.base_id}</b><span>{d.total_eqp} EQC</span></div>
+                  <div style={{ color: 'var(--text-muted)' }}>
+                    {d.run == null ? 'pas encore calculée' : d.run.status === 'DONE' ? `outil : ${eur(d.run.kpis?.cost_total)} · ${d.run.kpis?.tours} tournées` : d.run.status === 'ERROR' ? 'échec du calcul' : 'calcul en cours'}
+                  </div>
+                </button>
+              )
+            })}
           </div>
 
-          <div className="overflow-x-auto rounded border" style={{ borderColor: 'var(--border-color)' }}>
-            <table className="w-full text-sm">
-              <thead>
-                <tr style={{ backgroundColor: 'var(--bg-tertiary)' }}>
-                  <th className="px-3 py-2 text-left font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}></th>
-                  <th className="px-3 py-2 text-left font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Tour #</th>
-                  <th className="px-3 py-2 text-left font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Contrat / Véhicule</th>
-                  <th className="px-3 py-2 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>PDVs</th>
-                  <th className="px-3 py-2 text-right font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>EQP</th>
-                  <th className="px-3 py-2 text-right font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>KM</th>
-                  <th className="px-3 py-2 text-right font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Coût</th>
-                  <th className="px-3 py-2 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Départ</th>
-                  <th className="px-3 py-2 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Retour</th>
-                  <th className="px-3 py-2 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Durée</th>
-                  <th className="px-3 py-2 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Remplissage</th>
-                  <th className="px-3 py-2 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}></th>
-                </tr>
-              </thead>
-              <tbody>
-                {result.tours.map((tour) => {
-                  const isExpanded = expandedTours.has(tour.tour_number)
-                  const fillRate = tour.contract?.fill_rate_pct ?? 0
+          <div className="flex-1 min-w-0 flex flex-col gap-3">
+            {baseId === '' ? (
+              <div className="text-sm" style={{ color: 'var(--text-muted)' }}>Choisissez une base et une date, ou une journée dans la liste.</div>
+            ) : (
+              <div className="flex gap-2">
+                {canUpdate && <button disabled={!!busy} onClick={runShadow} className="px-3 py-1.5 rounded-lg text-sm font-semibold text-white disabled:opacity-50" style={{ backgroundColor: 'var(--color-primary)' }}>{busy === 'run' ? 'Calcul…' : 'Relancer l’optimiseur'}</button>}
+                {canUpdate && <button disabled={!!busy} onClick={capture} className="px-3 py-1.5 rounded-lg border text-sm disabled:opacity-50" style={{ borderColor: 'var(--border-color)' }}>Reprendre une copie des volumes</button>}
+              </div>
+            )}
+            {busy === 'compare' && <div className="text-sm" style={{ color: 'var(--text-muted)' }}>Chargement…</div>}
+            {cmp && (
+              <>
+                <div className="flex gap-3 flex-wrap items-start">
+                  <div className="rounded-lg border p-2" style={box}>
+                    <div className="text-sm font-bold mb-1">Mêmes règles, deux plans</div>
+                    <KpiTable a={cmp.rcam.kpis} b={cmp.outil.kpis} labelA="RCAM" labelB="Outil" />
+                    {cmp.rcam_unscheduled > 0 && <div className="text-[11px] mt-1" style={{ color: 'var(--color-warning)' }}>{cmp.rcam_unscheduled} tournée(s) RCAM pas encore ordonnancée(s) : ponctualité non mesurée pour elles.</div>}
+                  </div>
+                  <div className="flex-1 min-w-[300px] rounded-lg border p-2" style={box}>
+                    <div className="text-sm font-bold mb-1">Écarts à expliquer</div>
+                    {cmp.gaps.length === 0 && <div className="text-xs" style={{ color: 'var(--text-muted)' }}>Aucun écart marquant.</div>}
+                    <ul className="flex flex-col gap-1 max-h-[300px] overflow-auto">
+                      {cmp.gaps.map((g, i) => (
+                        <li key={i} className="text-xs flex gap-2 items-start">
+                          <span className="flex-1">{g.text}</span>
+                          <button className="text-[11px] underline shrink-0" style={{ color: 'var(--color-primary)' }} onClick={() => { setNoteFor(g.subject); setNoteReason(''); setNoteText('') }}>Expliquer</button>
+                        </li>
+                      ))}
+                    </ul>
+                    {noteFor !== null && (
+                      <div className="mt-2 p-2 rounded border flex flex-col gap-1" style={{ borderColor: 'var(--color-primary)' }}>
+                        <div className="text-xs font-semibold">Explication pour {noteFor}</div>
+                        <select value={noteReason} onChange={(e) => setNoteReason(e.target.value)} className="px-2 py-1 rounded border text-xs" style={INPUT}>
+                          <option value="">Raison…</option>
+                          {reasons.map((r) => <option key={r.code} value={r.code}>{r.label}</option>)}
+                        </select>
+                        <input value={noteText} onChange={(e) => setNoteText(e.target.value)} placeholder="Précision (facultatif)" className="px-2 py-1 rounded border text-xs" style={INPUT} />
+                        <div className="flex gap-2 justify-end">
+                          <button className="text-xs" onClick={() => setNoteFor(null)}>Annuler</button>
+                          <button className="text-xs font-semibold px-2 py-0.5 rounded text-white disabled:opacity-50" disabled={!noteReason} style={{ backgroundColor: 'var(--color-primary)' }} onClick={addNote}>Enregistrer</button>
+                        </div>
+                      </div>
+                    )}
+                    {cmp.notes.length > 0 && (
+                      <div className="mt-2">
+                        <div className="text-xs font-semibold">Explications reçues</div>
+                        {cmp.notes.map((n) => <div key={n.id} className="text-[11px]" style={{ color: 'var(--text-secondary)' }}><b>{n.subject}</b> — {n.reason}{n.comment ? ` : ${n.comment}` : ''} <i>({n.author})</i></div>)}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {(cmp.warnings.length > 0 || cmp.dropped.length > 0) && (
+                  <div className="rounded-lg border p-2 text-xs" style={{ ...box, borderColor: 'var(--color-warning)' }}>
+                    {cmp.warnings.map((w, i) => <div key={i}>⚠ {w}</div>)}
+                    {cmp.dropped.map((d, i) => <div key={`d${i}`}>✖ PDV #{d.pdv_id} {d.temp} ({d.eqp} EQC) non planifié par l’outil : {d.reason}</div>)}
+                  </div>
+                )}
+                <div className="rounded-lg border p-2 overflow-auto max-h-[420px]" style={box}>
+                  <div className="text-sm font-bold mb-1">PDV par PDV</div>
+                  <table className="text-xs w-full border-separate" style={{ borderSpacing: 0 }}>
+                    <thead className="sticky top-0" style={{ backgroundColor: 'var(--bg-secondary)', color: 'var(--text-muted)' }}><tr>
+                      {['PDV', 'Temp.', 'EQC', 'Tournée RCAM', 'Arrivée RCAM', 'Tournée outil', 'Arrivée outil', 'Même regroupement', 'Consignes'].map((h) => <th key={h} className="text-left px-2 py-1">{h}</th>)}
+                    </tr></thead>
+                    <tbody>
+                      {cmp.pdvs.map((r) => (
+                        <tr key={`${r.pdv_id}-${r.temp}`}>
+                          <td className="px-2 py-0.5"><b>{r.pdv_code}</b> <span style={{ color: 'var(--text-muted)' }}>{r.pdv_name}</span></td>
+                          <td className="px-2 py-0.5">{r.temp}</td>
+                          <td className="px-2 py-0.5">{r.eqp}</td>
+                          <td className="px-2 py-0.5">{r.rcam_tour ?? <span style={{ color: 'var(--color-danger)' }}>non planifié</span>}</td>
+                          <td className="px-2 py-0.5" style={{ color: (r.rcam_late ?? 0) > 0 ? 'var(--color-danger)' : undefined }}>{r.rcam_arrival?.slice(5) ?? '—'}{(r.rcam_late ?? 0) > 0 ? ` (+${r.rcam_late}′)` : ''}</td>
+                          <td className="px-2 py-0.5">{r.outil_tour ?? <span style={{ color: 'var(--color-danger)' }}>non planifié</span>}</td>
+                          <td className="px-2 py-0.5" style={{ color: (r.outil_late ?? 0) > 0 ? 'var(--color-danger)' : undefined }}>{r.outil_arrival?.slice(5) ?? '—'}{(r.outil_late ?? 0) > 0 ? ` (+${r.outil_late}′)` : ''}</td>
+                          <td className="px-2 py-0.5">{r.same_group ? '✓' : ''}</td>
+                          <td className="px-2 py-0.5" style={{ color: 'var(--text-muted)' }}>{r.consignes.join(' · ')}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="flex gap-3 flex-wrap">
+                  <ToursList ev={cmp.rcam} title="Tournées RCAM" />
+                  <ToursList ev={cmp.outil} title="Tournées de l’outil" />
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'simulation' && (
+        <div className="flex flex-col gap-3">
+          <div className="rounded-lg border p-3 flex items-end gap-3 flex-wrap" style={box}>
+            <div>
+              <label className="block text-xs font-semibold mb-1" style={{ color: 'var(--text-muted)' }}>Objectif</label>
+              <select value={simObjective} onChange={(e) => setSimObjective(e.target.value)} className="px-2 py-1.5 rounded border text-sm" style={INPUT}>
+                <option value="cost">Coût minimum</option><option value="vehicles">Moins de moyens</option><option value="punctuality">Au plus tôt</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1" style={{ color: 'var(--text-muted)' }}>Rotations max.</label>
+              <input type="number" min={1} max={4} value={simTrips} onChange={(e) => setSimTrips(Number(e.target.value) || 1)} className="w-20 px-2 py-1.5 rounded border text-sm" style={INPUT} />
+            </div>
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" checked={simUnassigned} onChange={(e) => setSimUnassigned(e.target.checked)} className="accent-orange-500" />
+              Seulement les volumes pas encore en tournée
+            </label>
+            <button disabled={baseId === '' || !!busy} onClick={simulate} className="px-3 py-1.5 rounded-lg text-sm font-semibold text-white disabled:opacity-50" style={{ backgroundColor: 'var(--color-primary)' }}>
+              {busy === 'sim' ? 'Calcul…' : 'Simuler'}
+            </button>
+          </div>
+          {sim && (
+            <>
+              {(sim.plan.warnings.length > 0 || sim.plan.dropped.length > 0) && (
+                <div className="rounded-lg border p-2 text-xs" style={{ ...box, borderColor: 'var(--color-warning)' }}>
+                  {sim.plan.warnings.map((w, i) => <div key={i}>⚠ {w}</div>)}
+                  {sim.plan.dropped.map((d, i) => <div key={`d${i}`}>✖ PDV #{d.pdv_id} {d.temp} ({d.eqp} EQC) : {d.reason}</div>)}
+                </div>
+              )}
+              {sim.evaluation && (
+                <div className="flex gap-3 flex-wrap items-start">
+                  <div className="rounded-lg border p-2" style={box}><KpiTable a={sim.evaluation.kpis} labelA="Outil" /></div>
+                  <div className="flex-1 min-w-[320px] flex flex-col gap-2">
+                    {canCreateTours && sim.plan.tours.length > 0 && (
+                      <div className="flex gap-2 items-center flex-wrap">
+                        <button disabled={!!busy || picked.size === 0} onClick={() => adopt(false)}
+                          className="px-3 py-1.5 rounded-lg text-sm font-semibold text-white disabled:opacity-50" style={{ backgroundColor: 'var(--color-primary)' }}>
+                          Valider la sélection ({picked.size})
+                        </button>
+                        <button disabled={!!busy} onClick={() => adopt(true)} className="px-3 py-1.5 rounded-lg border text-sm disabled:opacity-50" style={{ borderColor: 'var(--color-primary)', color: 'var(--color-primary)' }}>
+                          Valider tout le plan
+                        </button>
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Les tournées validées passent dans la planification ; le reste se planifie à la main.</span>
+                      </div>
+                    )}
+                    {adoptResult && (
+                      <div className="rounded border p-2 text-xs" style={{ borderColor: 'var(--border-color)' }}>
+                        {adoptResult.map((r, i) => (
+                          <div key={i} style={{ color: r.status === 'REFUSED' ? 'var(--color-danger)' : r.status === 'SCHEDULED' ? 'var(--color-success)' : 'var(--color-warning)' }}>
+                            {r.label} → {r.status === 'SCHEDULED' ? `${r.code} ordonnancée (départ ${r.departure?.slice(5)})` : r.status === 'CREATED' ? `${r.code} créée` : 'refusée'}{r.detail ? ` — ${r.detail}` : ''}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <ToursList ev={sim.evaluation} title="Tournées proposées" selected={picked} onToggle={togglePick} />
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === 'params' && params && (
+        <div className="rounded-lg border p-3 flex flex-col gap-3 max-w-[900px]" style={box}>
+          {[...new Set(PARAM_DEFS.map((p) => p.group))].map((g) => (
+            <div key={g}>
+              <div className="text-sm font-bold mb-1">{g}</div>
+              <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))' }}>
+                {PARAM_DEFS.filter((p) => p.group === g).map((p) => {
+                  const v = params[p.key]
+                  const set = (val: number | string | boolean) => setParams({ ...params, [p.key]: val })
                   return (
-                    <TourRow
-                      key={tour.tour_number}
-                      tour={tour}
-                      isExpanded={isExpanded}
-                      fillRate={fillRate}
-                      onToggle={() => toggleExpand(tour.tour_number)}
-                    />
+                    <div key={p.key} title={p.help}>
+                      <label className="block text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>{p.label}</label>
+                      {p.options ? (
+                        <select disabled={!canUpdate} value={String(v)} onChange={(e) => set(e.target.value)} className="w-full px-2 py-1 rounded border text-sm" style={INPUT}>
+                          {p.options.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                        </select>
+                      ) : typeof defaults[p.key] === 'boolean' ? (
+                        <input disabled={!canUpdate} type="checkbox" checked={!!v} onChange={(e) => set(e.target.checked)} className="accent-orange-500" />
+                      ) : typeof defaults[p.key] === 'number' ? (
+                        <input disabled={!canUpdate} type="number" step="any" value={String(v)} onChange={(e) => set(Number(e.target.value))} className="w-full px-2 py-1 rounded border text-sm" style={INPUT} />
+                      ) : (
+                        <input disabled={!canUpdate} value={String(v)} onChange={(e) => set(e.target.value)} className="w-full px-2 py-1 rounded border text-sm" style={INPUT} />
+                      )}
+                      {p.help && <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{p.help}{defaults[p.key] !== undefined && defaults[p.key] !== v ? ` (défaut : ${String(defaults[p.key])})` : ''}</div>}
+                    </div>
                   )
                 })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* Résumé / Summary */}
-      {result && result.tours.length > 0 && (
-        <div
-          className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3"
-        >
-          <SummaryCard label="Tours" value={result.summary.total_tours} />
-          <SummaryCard label="EQP" value={result.summary.total_eqp} />
-          <SummaryCard label="Poids (kg)" value={result.summary.total_weight_kg.toFixed(0)} />
-          <SummaryCard label="KM" value={result.summary.total_km.toFixed(1)} />
-          <SummaryCard label="Coût total" value={`${result.summary.total_cost.toFixed(2)} €`} />
-          <SummaryCard label="Remplissage moy." value={`${result.summary.avg_fill_rate_pct.toFixed(1)}%`} />
-        </div>
-      )}
-
-      {/* Non placés / Unassigned */}
-      {result && result.unassigned_pdvs.length > 0 && (
-        <div className="space-y-2">
-          <h2 className="text-base font-semibold" style={{ color: 'var(--color-danger, #ef4444)' }}>
-            PDV non placés ({result.unassigned_pdvs.length})
-          </h2>
-          <div className="overflow-x-auto rounded border" style={{ borderColor: 'var(--border-color)' }}>
-            <table className="w-full text-sm">
-              <thead>
-                <tr style={{ backgroundColor: 'var(--bg-tertiary)' }}>
-                  <th className="px-3 py-2 text-left font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Code</th>
-                  <th className="px-3 py-2 text-left font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Nom</th>
-                  <th className="px-3 py-2 text-left font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Ville</th>
-                  <th className="px-3 py-2 text-right font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>EQP</th>
-                  <th className="px-3 py-2 text-left font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Raison</th>
-                </tr>
-              </thead>
-              <tbody>
-                {result.unassigned_pdvs.map((p) => (
-                  <tr key={p.pdv_id} className="border-t" style={{ borderColor: 'var(--border-color)' }}>
-                    <td className="px-3 py-1.5 whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>{p.pdv_code}</td>
-                    <td className="px-3 py-1.5 whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>{p.pdv_name}</td>
-                    <td className="px-3 py-1.5 whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>{p.pdv_city || '—'}</td>
-                    <td className="px-3 py-1.5 text-right whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>{p.eqp_count}</td>
-                    <td className="px-3 py-1.5 whitespace-nowrap" style={{ color: '#eab308' }}>{p.reason}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* Résultat vide / Empty result */}
-      {result && result.tours.length === 0 && result.unassigned_pdvs.length === 0 && (
-        <div className="text-center py-12" style={{ color: 'var(--text-muted)' }}>
-          Aucun tour à suggérer pour ces critères.
-        </div>
-      )}
-    </div>
-  )
-}
-
-/* ── Sous-composants / Sub-components ── */
-
-function TourRow({
-  tour,
-  isExpanded,
-  fillRate,
-  onToggle,
-}: {
-  tour: SuggestedTour
-  isExpanded: boolean
-  fillRate: number
-  onToggle: () => void
-}) {
-  const hasWarnings = tour.warnings.length > 0
-  return (
-    <>
-      <tr
-        className="border-t cursor-pointer hover:opacity-90 transition-colors"
-        style={{ borderColor: 'var(--border-color)', backgroundColor: isExpanded ? 'var(--bg-secondary)' : 'transparent' }}
-        onClick={onToggle}
-      >
-        <td className="px-3 py-2 text-center whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
-          {isExpanded ? '▼' : '▶'}
-        </td>
-        <td className="px-3 py-2 font-semibold whitespace-nowrap" style={{ color: 'var(--color-primary)' }}>
-          {tour.tour_number}
-        </td>
-        <td className="px-3 py-2 whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>
-          {tour.contract ? (
-            <span title={`${tour.contract.transporter_name} — ${tour.contract.vehicle_name || tour.contract.vehicle_code || ''}`}>
-              {tour.contract.contract_code}
-              <span className="ml-1 text-xs" style={{ color: 'var(--text-muted)' }}>
-                {tour.contract.vehicle_type || ''}
-                {tour.contract.has_tailgate ? ' + hayon' : ''}
-              </span>
-            </span>
-          ) : (
-            <span style={{ color: 'var(--text-muted)' }}>Aucun contrat</span>
-          )}
-        </td>
-        <td className="px-3 py-2 text-center whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>{tour.stops.length}</td>
-        <td className="px-3 py-2 text-right font-medium whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>{tour.total_eqp}</td>
-        <td className="px-3 py-2 text-right whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>{tour.total_km.toFixed(1)}</td>
-        <td className="px-3 py-2 text-right whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>{tour.total_cost.toFixed(2)} €</td>
-        <td className="px-3 py-2 text-center whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>{tour.departure_time || '—'}</td>
-        <td className="px-3 py-2 text-center whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>{tour.return_time || '—'}</td>
-        <td className="px-3 py-2 text-center whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
-          {formatDuration(tour.total_duration_minutes)}
-        </td>
-        <td className="px-3 py-2 text-center font-semibold whitespace-nowrap" style={{ color: fillRateColor(fillRate) }}>
-          {fillRate > 0 ? `${fillRate.toFixed(0)}%` : '—'}
-        </td>
-        <td className="px-3 py-2 text-center whitespace-nowrap">
-          {hasWarnings && <span title={tour.warnings.join('\n')}>⚠️</span>}
-        </td>
-      </tr>
-
-      {/* Détails stops / Stop details */}
-      {isExpanded && (
-        <tr>
-          <td colSpan={12} style={{ backgroundColor: 'var(--bg-secondary)' }}>
-            <div className="px-6 py-2">
-              {/* Contract info */}
-              {tour.contract && (
-                <div className="text-xs mb-2" style={{ color: 'var(--text-muted)' }}>
-                  {tour.contract.transporter_name} — {tour.contract.vehicle_name || tour.contract.vehicle_code}
-                  {' '} ({tour.contract.capacity_eqp} EQP)
-                  {tour.contract.has_tailgate && ` — Hayon ${tour.contract.tailgate_type || ''}`}
-                </div>
-              )}
-
-              {/* Tour warnings */}
-              {tour.warnings.length > 0 && (
-                <div className="text-xs mb-2 space-y-0.5" style={{ color: '#eab308' }}>
-                  {tour.warnings.map((w, i) => (
-                    <div key={i}>⚠️ {w}</div>
-                  ))}
-                </div>
-              )}
-
-              <table className="w-full text-xs">
-                <thead>
-                  <tr style={{ backgroundColor: 'var(--bg-tertiary)' }}>
-                    <th className="px-2 py-1 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Seq</th>
-                    <th className="px-2 py-1 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Arrivée</th>
-                    <th className="px-2 py-1 text-left font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>PDV</th>
-                    <th className="px-2 py-1 text-left font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Ville</th>
-                    <th className="px-2 py-1 text-right font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>EQP</th>
-                    <th className="px-2 py-1 text-right font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Dist (km)</th>
-                    <th className="px-2 py-1 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Deadline</th>
-                    <th className="px-2 py-1 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>SAS</th>
-                    <th className="px-2 py-1 text-center font-medium whitespace-nowrap" style={{ color: 'var(--text-muted)' }}></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {tour.stops.map((stop) => {
-                    const hasStopWarning = stop.warnings.length > 0
-                    return (
-                      <tr
-                        key={stop.sequence_order}
-                        className="border-t"
-                        style={{ borderColor: 'var(--border-color)' }}
-                      >
-                        <td className="px-2 py-1 text-center whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
-                          {stop.sequence_order}
-                        </td>
-                        <td className="px-2 py-1 text-center font-mono whitespace-nowrap" style={{ color: hasStopWarning ? '#eab308' : 'var(--text-primary)' }}>
-                          {stop.arrival_time || '—'}
-                        </td>
-                        <td className="px-2 py-1 whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>
-                          <span className="font-medium">{stop.pdv_code}</span>
-                          <span className="ml-1" style={{ color: 'var(--text-secondary)' }}>— {stop.pdv_name}</span>
-                        </td>
-                        <td className="px-2 py-1 whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
-                          {stop.pdv_city || '—'}
-                        </td>
-                        <td className="px-2 py-1 text-right font-medium whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>
-                          {stop.eqp_count}
-                        </td>
-                        <td className="px-2 py-1 text-right whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
-                          {stop.distance_from_previous_km.toFixed(1)}
-                        </td>
-                        <td className="px-2 py-1 text-center font-mono whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
-                          {stop.deadline || '—'}
-                        </td>
-                        <td className="px-2 py-1 text-center whitespace-nowrap">
-                          {stop.has_sas ? (
-                            <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold" style={{ backgroundColor: 'rgba(59,130,246,0.15)', color: '#3b82f6' }}>
-                              SAS
-                            </span>
-                          ) : null}
-                        </td>
-                        <td className="px-2 py-1 text-center whitespace-nowrap">
-                          {hasStopWarning && (
-                            <span title={stop.warnings.join('\n')} style={{ cursor: 'help' }}>⚠️</span>
-                          )}
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
+              </div>
             </div>
-          </td>
-        </tr>
+          ))}
+          {canUpdate && (
+            <div className="flex items-center gap-3">
+              <button onClick={saveParams} className="px-3 py-1.5 rounded-lg text-sm font-semibold text-white" style={{ backgroundColor: 'var(--color-primary)' }}>Enregistrer</button>
+              {paramsMsg && <span className="text-sm">{paramsMsg}</span>}
+            </div>
+          )}
+        </div>
       )}
-    </>
-  )
-}
-
-function SummaryCard({ label, value }: { label: string; value: string | number }) {
-  return (
-    <div
-      className="rounded border px-4 py-3 text-center"
-      style={{ backgroundColor: 'var(--bg-secondary)', borderColor: 'var(--border-color)' }}
-    >
-      <div className="text-xs mb-1" style={{ color: 'var(--text-muted)' }}>{label}</div>
-      <div className="text-lg font-bold" style={{ color: 'var(--text-primary)' }}>{value}</div>
-    </div>
-  )
-}
-
-function SortableCriterion({
-  id,
-  rank,
-  meta,
-}: {
-  id: string
-  rank: string
-  meta: { label: string; description: string }
-}) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id })
-
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-    backgroundColor: isDragging ? 'var(--bg-tertiary)' : 'transparent',
-    borderColor: isDragging ? 'var(--color-primary)' : 'transparent',
-    opacity: isDragging ? 0.9 : 1,
-    zIndex: isDragging ? 10 : undefined,
-  }
-
-  return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      className="flex items-center gap-2 px-2 py-1.5 rounded border text-sm"
-    >
-      <span
-        {...attributes}
-        {...listeners}
-        className="cursor-grab active:cursor-grabbing text-base select-none"
-        style={{ color: 'var(--text-muted)' }}
-      >
-        ⠿
-      </span>
-      <span
-        className="inline-block w-8 text-center text-[10px] font-bold rounded px-1 py-0.5"
-        style={{ backgroundColor: 'var(--bg-tertiary)', color: 'var(--color-primary)' }}
-      >
-        {rank}
-      </span>
-      <span className="font-medium" style={{ color: 'var(--text-primary)' }}>{meta.label}</span>
-      <span className="text-xs" style={{ color: 'var(--text-muted)' }}>— {meta.description}</span>
     </div>
   )
 }

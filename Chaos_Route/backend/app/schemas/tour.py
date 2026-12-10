@@ -252,6 +252,8 @@ class TourRead(TourBase):
     id: int
     stops: list[TourStopRead] = []
     pooled: bool = False
+    # « OUTIL » = tournée proposée par l'aide à la décision et validée (10/12)
+    origin: str | None = None
 
 
 class ReorderStopsRequest(BaseModel):

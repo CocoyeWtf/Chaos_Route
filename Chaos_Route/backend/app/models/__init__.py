@@ -189,3 +189,5 @@ __all__ = [
     "AlertStatus",
     "AlertPriority",
 ]
+from app.models.pdv_consigne import PdvConsigne, ConsigneKind
+from app.models.shadow import ShadowSnapshot, ShadowRun, ShadowGapNote

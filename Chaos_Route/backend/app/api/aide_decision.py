@@ -254,6 +254,12 @@ async def adopt_tours(data: AdoptRequest, db: AsyncSession = Depends(get_db),
             results.append({"label": label, "status": "REFUSED",
                             "detail": f"Volumes modifiés depuis la simulation ({len(gone)} supprimé(s), {len(taken)} déjà en tournée) : relancez la simulation."})
             continue
+        partial = [int(v[0]) for s in t.stops for v in s.volumes
+                   if abs(float(v[1]) - float(live[int(v[0])].eqp_count)) > 0.01]
+        if partial or len(set(vol_ids)) != len(vol_ids):
+            results.append({"label": label, "status": "REFUSED",
+                            "detail": "Cette tournée ne prend qu'une partie d'un volume : découpez-le d'abord dans la construction, puis placez-le à la main."})
+            continue
         contract = await db.get(Contract, t.contract_id) if t.contract_id else None
         temps = {s.temp for s in t.stops}
         vt = contract.vehicle_type.value if contract and contract.vehicle_type is not None and hasattr(contract.vehicle_type, "value") else (

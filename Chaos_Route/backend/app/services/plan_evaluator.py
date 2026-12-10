@@ -86,7 +86,7 @@ def evaluate(ctx: PlanContext, tours: list[dict], resources: dict[str, Resource]
                 km += ctx.km(prev, 0)
                 tax += ctx.km_tax(prev, 0)
                 t += ctx.minutes(prev, 0)
-            start = dep - p.loading_time(sum(float(x["eqp"]) for x in tr["stops"]))
+            start = dep - p.driver_prep(r, sum(float(x["eqp"]) for x in tr["stops"]))
             end = t
             work = end - start
 
@@ -126,7 +126,23 @@ def evaluate(ctx: PlanContext, tours: list[dict], resources: dict[str, Resource]
     res_out = []
     for key, rows in per_res.items():
         r = rows[0]["_r"]
-        work = sum(x["work_minutes"] for x in rows)
+        # Temps de travail = réunion des créneaux des rotations : deux tournées
+        # qui se chevauchent ne se comptent pas deux fois, et sont signalées.
+        ivs = sorted((x["_start"], x["_end"]) for x in rows if x["_start"] is not None)
+        work, cur_s, cur_e, overlap = 0, None, None, 0
+        for s_, e_ in ivs:
+            if cur_e is None or s_ >= cur_e:
+                if cur_e is not None:
+                    work += cur_e - cur_s
+                cur_s, cur_e = s_, e_
+            else:
+                overlap += min(e_, cur_e) - s_
+                cur_e = max(cur_e, e_)
+        if cur_e is not None:
+            work += cur_e - cur_s
+        if overlap > 0:
+            violations.append({"tour": rows[0]["label"], "type": "CHEVAUCHEMENT",
+                               "text": f"{r.label} : rotations qui se chevauchent ({overlap} min) avec les temps de chargement retenus"})
         starts = [x["_start"] for x in rows if x["_start"] is not None]
         ends = [x["_end"] for x in rows if x["_end"] is not None]
         amplitude = (max(ends) - min(starts)) if starts and ends else None

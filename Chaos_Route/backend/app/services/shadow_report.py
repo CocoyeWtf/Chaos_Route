@@ -145,12 +145,12 @@ def build_pdf(cmp_: dict, base: BaseLogistics, generated_at: datetime) -> bytes:
     ta, tb = Table(res_rows(cmp_["rcam"]), colWidths=widths, repeatRows=1), Table(res_rows(cmp_["outil"]), colWidths=widths, repeatRows=1)
     ta.setStyle(tbl_style)
     tb.setStyle(tbl_style)
-    story += [Paragraph("2. Moyens utilisés (rotations, journée, heures sup)", h2),
+    story += [PageBreak(), Paragraph("2. Moyens utilisés (rotations, journée, heures sup)", h2),
               Table([[Paragraph("<b>RCAM</b>", body), Paragraph("<b>Outil</b>", body)], [ta, tb]],
                     colWidths=[134 * mm, 134 * mm], style=[("VALIGN", (0, 0), (-1, -1), "TOP")])]
 
     # 3. Écarts à expliquer (cases à compléter) / Gaps to explain
-    story += [PageBreak(), Paragraph("3. Écarts à expliquer — à compléter par le RCAM", h2),
+    story += [Spacer(1, 8), Paragraph("3. Écarts à expliquer — à compléter par le RCAM", h2),
               Paragraph("Pour chaque écart : cocher la raison et préciser si besoin. Ce retour sert à ajuster les "
                         "réglages de l'outil (ou à confirmer qu'il a raison). Il peut aussi être saisi dans "
                         "Aide à la décision > Comparaison > « Expliquer ».", small), Spacer(1, 3)]

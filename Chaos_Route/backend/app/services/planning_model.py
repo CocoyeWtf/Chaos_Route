@@ -67,6 +67,10 @@ class PlannerParams:
     # 15 min + chargement à 30 palettes (EQC) par heure.
     base_dock_minutes: int = 15
     loading_eqc_per_hour: float = 30.0
+    # Semi : la remorque est chargée à quai pendant que le chauffeur roule ; il
+    # n'attache qu'une remorque prête (seule la mise à quai compte dans sa
+    # journée). Porteur : le chargement se fait camion présent.
+    semi_preloaded: bool = True
     default_dock_minutes: int = 15
     default_unload_per_eqp_minutes: float = 2.0
     # Moyens : rotations, durée d'une tournée, journée du chauffeur
@@ -93,6 +97,12 @@ class PlannerParams:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    def driver_prep(self, r: "Resource", eqp: float) -> int:
+        """Minutes du chauffeur à la base avant le départ / Driver time before departure."""
+        if self.semi_preloaded and r.vehicle_type in (None, "SEMI", "SEMI_COURTE"):
+            return int(self.base_dock_minutes)
+        return self.loading_time(eqp)
 
     def loading_time(self, eqp: float) -> int:
         """Minutes passées à quai à la base pour charger `eqp` EQC."""
@@ -452,17 +462,28 @@ async def build_context(
     # Une charge plus grosse que le plus grand moyen est répartie en plusieurs
     # charges, volume par volume (un volume n'est jamais coupé en deux : il doit
     # pouvoir être rattaché tel quel à une tournée si le plan est validé).
+    # Le plafond est celui du plus gros moyen QUE CE PDV ACCEPTE (un PDV
+    # « porteur uniquement » ne reçoit pas 54 EQC d'un coup). Un volume plus
+    # gros que ce plafond est partagé (part marquée : à découper à la main si
+    # le plan est validé).
     max_cap = max([r.capacity for r in resources] or [DEFAULT_CAPACITY_EQP])
     loads: list[Load] = []
     for ld in agg.values():
         pdv = pdvs.get(ld.pdv_id)
-        if ld.eqp <= max_cap + 1e-6 or not ld.volumes:
-            chunks = [ld.volumes] if ld.volumes else [[]]
+        cap = max([r.capacity for r in resources if resource_accepts(r, pdv, ld.temp)] or [max_cap])
+        vols: list[tuple[int, float]] = []
+        for vid, e in ld.volumes:
+            n = max(1, math.ceil(e / cap - 1e-9))
+            vols += [(vid, round(e / n, 2))] * n
+            if n > 1:
+                ld.notes.append(f"Volume {vid} ({e:g} EQC) partagé en {n} : plus gros que le moyen accepté ({cap:g})")
+        if ld.eqp <= cap + 1e-6 or not vols:
+            chunks = [vols] if vols else [[]]
         else:
             chunks = []
-            for vid, e in sorted(ld.volumes, key=lambda x: -x[1]):
+            for vid, e in sorted(vols, key=lambda x: -x[1]):
                 for ch in chunks:
-                    if sum(x[1] for x in ch) + e <= max_cap + 1e-6:
+                    if sum(x[1] for x in ch) + e <= cap + 1e-6:
                         ch.append((vid, e))
                         break
                 else:
@@ -471,6 +492,7 @@ async def build_context(
             eqp = sum(x[1] for x in ch) if ld.volumes else ld.eqp
             piece = Load(key=ld.key if len(chunks) == 1 else f"{ld.key}#{i + 1}", pdv_id=ld.pdv_id, temp=ld.temp,
                          eqp=round(eqp, 2), release=ld.release, volume_ids=[x[0] for x in ch], volumes=list(ch))
+            piece.notes = list(ld.notes)
             piece.service = _service_minutes(pdv, piece.eqp, p)
             _domain_for(piece, pdv, consignes.get(ld.pdv_id, []), dispatch_date, p)
             if len(chunks) > 1:

@@ -251,14 +251,15 @@ def _simulate(ctx: PlanContext, seq, dep: int):
     return t + ctx.minutes(prev, 0), late
 
 
-def _trip_options(ctx: PlanContext, trips: list[dict], out: dict) -> list[dict]:
-    """Pour chaque tournée : départs possibles (q, durée totale, retard), moyens
-    compatibles, km et taxe. / Departure options, compatible means, km, tax."""
+def _trip_options(ctx: PlanContext, trips: list[dict], out: dict, offset: int = 0) -> list[dict]:
+    """Pour chaque tournée : départs possibles du quai (q, durée remorque
+    chargement compris, retard), moyens compatibles, km, taxe."""
     p = ctx.params
     res = ctx.resources
     horizon = day_offset(ctx.dispatch_date, shift_day(ctx.dispatch_date, p.deadline_day_offset)) + 1440 + p.late_tolerance_minutes
     infos = []
-    for ti, tr in enumerate(trips):
+    for k, tr in enumerate(trips):
+        ti = offset + k
         seq = tr["loads"]
         eqp = sum(ld.eqp for ld in seq)
         L = p.loading_time(eqp)
@@ -281,12 +282,21 @@ def _trip_options(ctx: PlanContext, trips: list[dict], out: dict) -> list[dict]:
         cand = [ri for ri, r in enumerate(res)
                 if r.capacity >= eqp - 1e-6 and all(resource_accepts(r, ctx.pdvs.get(ld.pdv_id), ld.temp) for ld in seq)
                 and (r.multi_temp or len({ld.temp for ld in seq}) == 1)]
-        infos.append({"ti": ti, "L": L, "options": options, "km": km, "tax": tax, "cand": cand, "eqp": eqp})
+        prep = {ri: p.driver_prep(res[ri], eqp) for ri in cand}
+        infos.append({"ti": ti, "L": L, "options": options, "km": km, "tax": tax, "cand": cand, "eqp": eqp,
+                      "prep": prep, "loads": seq})
     return infos
 
 
+def _driver_iv(inf: dict, ri: int, opt: tuple) -> tuple[int, int]:
+    """Créneau du chauffeur pour cette tournée sur ce moyen : de sa prise de
+    poste à quai jusqu'au retour à la base."""
+    q, size, _late = opt
+    return q - inf["prep"][ri], q - inf["L"] + size
+
+
 def _plan_cost(ctx: PlanContext, infos: list[dict], assign: dict) -> float:
-    """Coût (centimes) d'une affectation {ti: (moyen, option)} — même formule que CP-SAT."""
+    """Coût (centimes) d'une affectation {ti: (moyen, option)}."""
     p = ctx.params
     res = ctx.resources
     total = 0
@@ -295,13 +305,13 @@ def _plan_cost(ctx: PlanContext, infos: list[dict], assign: dict) -> float:
         if inf["ti"] not in assign:
             total += UNASSIGNED_PENALTY
             continue
-        ri, (q, size, late) = assign[inf["ti"]]
+        ri, opt = assign[inf["ti"]]
         r = res[ri]
         total += int(round((inf["km"] * r.km_cost + (0 if r.billing_flat else inf["tax"])) * 100))
-        total += late * int(round(p.late_cost_per_minute * 100))
+        total += opt[2] * int(round(p.late_cost_per_minute * 100))
         if p.objective == "punctuality":
-            total += q * int(round(p.early_cost_per_hour * 100 / 60))
-        by_res[ri].append((q - inf["L"], q - inf["L"] + size))
+            total += opt[0] * int(round(p.early_cost_per_hour * 100 / 60))
+        by_res[ri].append(_driver_iv(inf, ri, opt))
     for ri, iv in by_res.items():
         r = res[ri]
         span = max(e for _s, e in iv) - min(s_ for s_, _e in iv)
@@ -312,15 +322,21 @@ def _plan_cost(ctx: PlanContext, infos: list[dict], assign: dict) -> float:
     return total
 
 
-def _greedy(ctx: PlanContext, infos: list[dict]) -> dict:
+def _greedy(ctx: PlanContext, infos: list[dict], seed: dict | None = None, seed_infos: list[dict] | None = None) -> dict:
     """Affectation chronologique : chaque tournée va au moyen qui la prend au
     moindre coût — rotation de plus sur un moyen déjà payé (avec ses heures
-    sup), ou nouveau moyen (avec son terme fixe). / Chronological greedy."""
+    sup), ou nouveau moyen (avec son terme fixe). `seed` : affectations déjà
+    faites, conservées (réparation)."""
     p = ctx.params
     res = ctx.resources
     late_c = p.late_cost_per_minute * 100
     state: dict = {}
-    assign: dict = {}
+    assign: dict = dict(seed or {})
+    by_ti = {i["ti"]: i for i in (seed_infos or [])}
+    for ti, (ri, opt) in (seed or {}).items():
+        s_, e_ = _driver_iv(by_ti[ti], ri, opt)
+        st = state.setdefault(ri, {"ivs": []})
+        st["ivs"].append((s_, e_))
     order = sorted(infos, key=lambda inf: min(inf["options"], key=lambda o: (o[2], o[0]))[0])
     for inf in order:
         best = None
@@ -330,29 +346,37 @@ def _greedy(ctx: PlanContext, infos: list[dict]) -> dict:
             km_c = (inf["km"] * r.km_cost + (0 if r.billing_flat else inf["tax"])) * 100
             if st is None:
                 opt = min(inf["options"], key=lambda o: (o[2], o[0]))
+                s_, e_ = _driver_iv(inf, ri, opt)
                 fixed = r.fixed_cost + (p.vehicle_penalty if p.objective == "vehicles" else 0)
-                cost = fixed * 100 + km_c + max(0, opt[1] - p.normal_work_minutes) * r.overtime_cost_per_min * 100 + opt[2] * late_c
+                cost = fixed * 100 + km_c + max(0, e_ - s_ - p.normal_work_minutes) * r.overtime_cost_per_min * 100 + opt[2] * late_c
             else:
-                if st["trips"] >= max(1, int(p.max_trips)):
+                if len(st["ivs"]) >= max(1, int(p.max_trips)):
                     continue
-                feas = [o for o in inf["options"] if o[0] - inf["L"] >= st["last"]
-                        and o[0] - inf["L"] + o[1] - st["first"] <= p.max_amplitude_minutes]
+                first = min(a for a, _b in st["ivs"])
+                last = max(b for _a, b in st["ivs"])
+                feas = []
+                for o in inf["options"]:
+                    s_, e_ = _driver_iv(inf, ri, o)
+                    if any(s_ < b and e_ > a for a, b in st["ivs"]):
+                        continue
+                    if max(last, e_) - min(first, s_) > p.max_amplitude_minutes:
+                        continue
+                    feas.append(o)
                 if not feas:
                     continue
-                opt = min(feas, key=lambda o: (o[2], o[0]))
-                old = max(0, st["last"] - st["first"] - p.normal_work_minutes)
-                new = max(0, opt[0] - inf["L"] + opt[1] - st["first"] - p.normal_work_minutes)
+                opt = min(feas, key=lambda o: (o[2], abs(_driver_iv(inf, ri, o)[0] - last)))
+                s_, e_ = _driver_iv(inf, ri, opt)
+                old = max(0, last - first - p.normal_work_minutes)
+                new = max(0, max(last, e_) - min(first, s_) - p.normal_work_minutes)
                 cost = km_c + (new - old) * r.overtime_cost_per_min * 100 + opt[2] * late_c
             if r.hour_cost:
-                cost += opt[1] * r.hour_cost * 100 / 60
+                cost += (e_ - s_) * r.hour_cost * 100 / 60
             if best is None or cost < best[0]:
                 best = (cost, ri, opt)
         if best is None:
             continue
         _c, ri, opt = best
-        st = state.setdefault(ri, {"first": opt[0] - inf["L"], "last": 0, "trips": 0})
-        st["last"] = opt[0] - inf["L"] + opt[1]
-        st["trips"] += 1
+        state.setdefault(ri, {"ivs": []})["ivs"].append(_driver_iv(inf, ri, opt))
         assign[inf["ti"]] = (ri, opt)
     return assign
 
@@ -374,11 +398,24 @@ def _schedule_trips(ctx: PlanContext, trips: list[dict], seconds: float, out: di
     except Exception:  # noqa: BLE001 — l'heuristique suffit si l'amélioration échoue
         log.exception("planner_v2 : amélioration CP-SAT en échec, heuristique conservée")
 
+    # Réparation : une tournée sans moyen est éclatée (une charge par tournée)
+    # et replacée, plutôt que de laisser des PDV sans livraison.
+    orphans = [inf for inf in infos if inf["ti"] not in best_assign]
+    if orphans:
+        pieces = [{"family": None, "loads": [ld]} for inf in orphans for ld in inf["loads"]]
+        new_infos = _trip_options(ctx, pieces, out, offset=len(trips) + 1000)
+        repaired = _greedy(ctx, new_infos, seed=best_assign, seed_infos=infos)
+        if len(repaired) > len(best_assign):
+            infos = [i for i in infos if i["ti"] in best_assign] + new_infos
+            best_assign = repaired
+            out["warnings"].append(f"{len(orphans)} tournée(s) sans moyen disponible ont été éclatées pour être livrées.")
+        best_cost = _plan_cost(ctx, infos, best_assign)
+
     out["objective"] = best_cost / 100.0
     per_res = defaultdict(list)
     for inf in infos:
         if inf["ti"] not in best_assign:
-            for ld in trips[inf["ti"]]["loads"]:
+            for ld in inf["loads"]:
                 out["dropped"].append(_drop(ld, "Pas de moyen disponible à temps (amplitude, chevauchement)"))
             continue
         ri, opt = best_assign[inf["ti"]]
@@ -391,7 +428,7 @@ def _schedule_trips(ctx: PlanContext, trips: list[dict], seconds: float, out: di
                 "contract_id": r.contract.id if r.contract is not None else None,
                 "trip": k, "departure": q,
                 "stops": [{"pdv_id": ld.pdv_id, "temp": ld.temp, "eqp": ld.eqp, "load_key": ld.key,
-                           "volumes": [[vid, e] for vid, e in ld.volumes]} for ld in trips[inf["ti"]]["loads"]],
+                           "volumes": [[vid, e] for vid, e in ld.volumes]} for ld in inf["loads"]],
             })
 
 
@@ -413,10 +450,8 @@ def _cpsat(ctx: PlanContext, infos: list[dict], hint: dict, seconds: float):
         size = model.NewIntVar(0, H, f"d{ti}")
         late = model.NewIntVar(0, H, f"l{ti}")
         model.AddAllowedAssignments([q, size, late], opts)
-        start = model.NewIntVar(-H, H, f"s{ti}")
-        model.Add(start == q - inf["L"])
         end = model.NewIntVar(-H, 2 * H, f"e{ti}")
-        model.Add(end == start + size)
+        model.Add(end == q - inf["L"] + size)
         if h:
             model.AddHint(q, h[1][0])
             model.AddHint(size, h[1][1])
@@ -424,10 +459,11 @@ def _cpsat(ctx: PlanContext, infos: list[dict], hint: dict, seconds: float):
         un = model.NewBoolVar(f"u{ti}")
         xs = []
         for ri in inf["cand"]:
+            prep = inf["prep"][ri]
             x = model.NewBoolVar(f"x{ti}_{ri}")
             model.AddHint(x, 1 if h and h[0] == ri else 0)
-            iv = model.NewOptionalIntervalVar(start, size, end, x, f"i{ti}_{ri}")
-            by_res[ri].append((x, iv, start, end))
+            iv = model.NewOptionalIntervalVar(q - prep, size + (prep - inf["L"]), end, x, f"i{ti}_{ri}")
+            by_res[ri].append((x, iv, q - prep, end))
             r = res[ri]
             objective.append(x * int(round((inf["km"] * r.km_cost + (0 if r.billing_flat else inf["tax"])) * 100)))
             xs.append(x)
@@ -441,8 +477,8 @@ def _cpsat(ctx: PlanContext, infos: list[dict], hint: dict, seconds: float):
     hint_res = defaultdict(list)
     info_by_ti = {i["ti"]: i for i in infos}
     for ti, (ri, opt) in hint.items():
-        inf = info_by_ti[ti]
-        hint_res[ri].append((opt[0] - inf["L"], opt[0] - inf["L"] + opt[1]))
+        if ti in info_by_ti:
+            hint_res[ri].append(_driver_iv(info_by_ti[ti], ri, opt))
     for ri, items in by_res.items():
         r = res[ri]
         model.AddNoOverlap([iv for _x, iv, _s, _e in items])

@@ -10,13 +10,14 @@ Rien ici ne crée de tournée ni ne modifie de volume.
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_permission
 from app.database import get_db
-from app.models.shadow import GAP_REASONS, ShadowGapNote, ShadowRun, ShadowSnapshot
+from app.models.shadow import GAP_REASONS, ShadowGapNote, ShadowReport, ShadowRun, ShadowSnapshot
 from app.models.user import User
 from app.services import shadow_service
 from app.services.planning_model import PlannerParams, load_params, save_params
@@ -298,3 +299,49 @@ async def adopt_tours(data: AdoptRequest, db: AsyncSession = Depends(get_db),
     return {"results": results,
             "created": sum(1 for r in results if r["status"] in ("CREATED", "SCHEDULED")),
             "scheduled": sum(1 for r in results if r["status"] == "SCHEDULED")}
+
+
+# ── Rapports PDF / PDF reports ───────────────────────────────────────────
+
+@router.get("/shadow/reports")
+async def list_reports(date_from: str = Query(...), date_to: str = Query(...),
+                       db: AsyncSession = Depends(get_db),
+                       user: User = Depends(require_permission("aide-decision", "read"))):
+    rows = (await db.execute(select(ShadowReport.id, ShadowReport.dispatch_date, ShadowReport.base_id,
+                                    ShadowReport.trigger, ShadowReport.run_id, ShadowReport.summary_json,
+                                    ShadowReport.created_by, ShadowReport.created_at).where(
+        ShadowReport.dispatch_date >= date_from, ShadowReport.dispatch_date <= date_to,
+    ).order_by(ShadowReport.dispatch_date.desc(), ShadowReport.id.desc()))).all()
+    return [{"id": r.id, "dispatch_date": r.dispatch_date, "base_id": r.base_id, "trigger": r.trigger,
+             "run_id": r.run_id, "summary": json.loads(r.summary_json or "null"), "created_by": r.created_by,
+             "created_at": str(r.created_at)} for r in rows]
+
+
+class ReportRequest(BaseModel):
+    dispatch_date: str
+    base_id: int
+    rerun: bool = False
+
+
+@router.post("/shadow/reports")
+async def create_report(data: ReportRequest, db: AsyncSession = Depends(get_db),
+                        user: User = Depends(require_permission("aide-decision", "update"))):
+    """Produire le rapport à la demande (relance l'optimiseur si `rerun`, avec
+    les réglages en cours — les calculs précédents sont conservés)."""
+    from app.services.shadow_report import generate_report
+
+    rep = await generate_report(db, data.dispatch_date, data.base_id, "MANUAL", _who(user), rerun=data.rerun)
+    if rep is None:
+        raise HTTPException(404, "Pas de volumes, ou calcul en échec, pour cette journée.")
+    return {"id": rep.id}
+
+
+@router.get("/shadow/reports/{report_id}/pdf")
+async def report_pdf(report_id: int, db: AsyncSession = Depends(get_db),
+                     user: User = Depends(require_permission("aide-decision", "read"))):
+    rep = await db.get(ShadowReport, report_id)
+    if rep is None:
+        raise HTTPException(404, "Rapport introuvable")
+    base = rep.base_id
+    return Response(content=rep.pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="comparatif_outil_rcam_{rep.dispatch_date}_base{base}.pdf"'})

@@ -63,8 +63,10 @@ class PlannerParams:
     prep_start_time: str = "05:00"
     # Délai minimal entre l'arrivée des volumes (heure de répartition) et leur disponibilité
     release_offset_minutes: int = 0
-    # Chargement à quai avant chaque départ (et entre deux rotations)
-    loading_minutes: int = 30
+    # Chargement à la base avant chaque rotation (Dominic, 10/12) : mise à quai
+    # 15 min + chargement à 30 palettes (EQC) par heure.
+    base_dock_minutes: int = 15
+    loading_eqc_per_hour: float = 30.0
     default_dock_minutes: int = 15
     default_unload_per_eqp_minutes: float = 2.0
     # Moyens : rotations, durée d'une tournée, journée du chauffeur
@@ -91,6 +93,11 @@ class PlannerParams:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    def loading_time(self, eqp: float) -> int:
+        """Minutes passées à quai à la base pour charger `eqp` EQC."""
+        rate = self.loading_eqc_per_hour or 30.0
+        return int(round(self.base_dock_minutes + float(eqp) * 60.0 / rate))
 
 
 PARAM_PREFIX = "shadow."

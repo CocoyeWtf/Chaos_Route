@@ -311,3 +311,27 @@ async def test_valider_une_tournee_de_l_outil_la_met_dans_le_cycle_normal(client
         Volume.base_origin_id == base_id, Volume.dispatch_date == B, Volume.tour_id.is_(None)))).all()
     assert len(free) == 6 - len(vids)
 
+
+
+@pytest.mark.asyncio
+async def test_rapport_pdf_du_jour(client, db_session, test_region, site):
+    """Routine du 10/12 : comparatif PDF avec cases à compléter, sans perdre
+    les calculs précédents (relancer = nouveau calcul, l'ancien reste)."""
+    from sqlalchemy import func, select
+
+    from app.models.shadow import ShadowRun
+
+    base, pdvs = site
+    base_id = base.id
+    await _contract(db_session, test_region, base)
+    await _volumes(db_session, base, pdvs[:3], 10)
+    r1 = await client.post("/api/aide-decision/shadow/reports", json={"dispatch_date": B, "base_id": base_id})
+    assert r1.status_code == 200, r1.text
+    pdf = await client.get(f"/api/aide-decision/shadow/reports/{r1.json()['id']}/pdf")
+    assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
+    r2 = await client.post("/api/aide-decision/shadow/reports", json={"dispatch_date": B, "base_id": base_id, "rerun": True})
+    assert r2.status_code == 200
+    runs = (await db_session.execute(select(func.count(ShadowRun.id)).where(ShadowRun.base_id == base_id))).scalar()
+    assert runs == 2
+    lst = (await client.get("/api/aide-decision/shadow/reports", params={"date_from": B, "date_to": B})).json()
+    assert len([x for x in lst if x["base_id"] == base_id]) == 2

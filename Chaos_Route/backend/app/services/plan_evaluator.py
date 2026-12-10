@@ -86,7 +86,7 @@ def evaluate(ctx: PlanContext, tours: list[dict], resources: dict[str, Resource]
                 km += ctx.km(prev, 0)
                 tax += ctx.km_tax(prev, 0)
                 t += ctx.minutes(prev, 0)
-            start = dep - p.loading_minutes
+            start = dep - p.loading_time(sum(float(x["eqp"]) for x in tr["stops"]))
             end = t
             work = end - start
 
@@ -99,7 +99,7 @@ def evaluate(ctx: PlanContext, tours: list[dict], resources: dict[str, Resource]
             if not resource_accepts(r, ctx.pdvs.get(s["pdv_id"]), s["temp"]):
                 violations.append({"tour": tr.get("label"), "type": "GABARIT",
                                    "text": f"{_code(ctx, s['pdv_id'])} : moyen non adapté (gabarit, quai/hayon ou température)"})
-        if start is not None and work > p.max_trip_minutes + p.loading_minutes:
+        if start is not None and dep is not None and end - dep > p.max_trip_minutes:
             violations.append({"tour": tr.get("label"), "type": "DUREE",
                                "text": f"Tournée de {work // 60} h {work % 60:02d} (> {p.max_trip_minutes // 60} h)"})
         km_cost = km * r.km_cost

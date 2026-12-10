@@ -326,6 +326,10 @@ async def shadow_scheduler(interval_seconds: int = SCHEDULER_INTERVAL_SECONDS) -
         try:
             async with async_session() as session:
                 await shadow_tick(session)
+            # Rapport PDF quotidien de la veille (une fois par base) / Daily PDF
+            from app.services.shadow_report import daily_reports
+            async with async_session() as session:
+                await daily_reports(session)
         except asyncio.CancelledError:
             raise
         except Exception:

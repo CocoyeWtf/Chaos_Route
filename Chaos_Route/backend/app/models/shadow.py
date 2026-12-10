@@ -18,7 +18,7 @@ Aucune de ces tables n'est lue par les écrans d'exploitation : elles ne
 peuvent rien casser de ce qui fonctionne.
 """
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, Float, func
+from sqlalchemy import DateTime, ForeignKey, Integer, LargeBinary, String, Text, Float, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -91,3 +91,22 @@ GAP_REASONS: dict[str, str] = {
     "OUTIL_MEILLEUR": "L'outil a raison, à reprendre",
     "AUTRE": "Autre (préciser)",
 }
+
+
+class ShadowReport(Base, TenantMixin):
+    """Rapport PDF quotidien « outil vs RCAM » (10/12, demande de Dominic : une
+    routine qui chaque jour compare, édite un PDF avec des cases à compléter par
+    les RCAM). Les copies et résultats restent en base : on peut relancer
+    l'optimiseur avec d'autres réglages et régénérer le rapport."""
+    __tablename__ = "shadow_reports"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    dispatch_date: Mapped[str] = mapped_column(String(10), nullable=False, index=True)
+    base_id: Mapped[int] = mapped_column(ForeignKey("bases_logistics.id"), nullable=False, index=True)
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("shadow_runs.id", ondelete="SET NULL"))
+    # AUTO (routine quotidienne) | MANUAL
+    trigger: Mapped[str] = mapped_column(String(20), default="AUTO")
+    pdf: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    summary_json: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str | None] = mapped_column(String(150))
+    created_at: Mapped[str | None] = mapped_column(DateTime, server_default=func.now())

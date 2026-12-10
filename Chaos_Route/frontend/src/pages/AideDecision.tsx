@@ -70,8 +70,9 @@ const PARAM_DEFS: { key: string; label: string; help: string; group: string; opt
   { key: 'non_sas_deadline', label: 'Échéance PDV sans SAS', group: 'Cahier des charges', help: 'Heure limite le jour C.' },
   { key: 'late_tolerance_minutes', label: 'Retard maximum toléré (min)', group: 'Cahier des charges', help: 'Au-delà, le PDV est déclaré non livrable plutôt que livré en retard.' },
   { key: 'release_offset_minutes', label: 'Délai minimal arrivée des volumes → prêts (min)', group: 'Base', help: 'Délai plancher après l’heure de répartition.' },
-  { key: 'loading_minutes', label: 'Chargement avant départ (min)', group: 'Base', help: 'À chaque rotation.' },
-  { key: 'max_trips', label: 'Rotations maximum par moyen', group: 'Moyens et chauffeurs', help: 'Faire tourner les moyens : le terme fixe n’est payé qu’une fois.' },
+  { key: 'base_dock_minutes', label: 'Mise à quai à la base (min)', group: 'Base', help: 'À chaque rotation.' },
+  { key: 'loading_eqc_per_hour', label: 'Cadence de chargement (EQC/h)', group: 'Base', help: 'Ex. 30 palettes à l’heure.' },
+  { key: 'max_trips', label: 'Rotations maximum par moyen', group: 'Moyens et chauffeurs', help: 'Plafond technique ; l’amplitude et le plan décident (souvent 1-2, parfois 3).' },
   { key: 'max_trip_minutes', label: 'Durée maximum d’une tournée (min)', group: 'Moyens et chauffeurs', help: 'Règle des 10 h de l’ordonnancement.' },
   { key: 'normal_work_minutes', label: 'Journée normale (min)', group: 'Moyens et chauffeurs', help: 'Au-delà : heures supplémentaires.' },
   { key: 'overtime_cost_per_hour', label: 'Coût d’une heure sup (€/h)', group: 'Moyens et chauffeurs', help: 'Si le contrat n’a pas de coût horaire.' },
@@ -168,7 +169,7 @@ export default function AideDecision() {
   const canUpdate = useAuthStore((s) => s.hasPermission('aide-decision', 'update'))
   const canCreateTours = useAuthStore((s) => s.hasPermission('tour-planning', 'create'))
   const { data: bases } = useApi<BaseLogistics>('/bases')
-  const [tab, setTab] = useState<'shadow' | 'simulation' | 'params'>('shadow')
+  const [tab, setTab] = useState<'shadow' | 'reports' | 'simulation' | 'params'>('shadow')
   const [baseId, setBaseId] = useState<number | ''>('')
   const [day, setDay] = useState(today())
   const baseMap = useMemo(() => new Map(bases.map((b) => [b.id, b])), [bases])
@@ -263,6 +264,23 @@ export default function AideDecision() {
     } catch (e) { setMsg(err(e)) } finally { setBusy(null) }
   }
 
+  /* ── Rapports PDF (routine quotidienne + à la demande) ── */
+  const [reports, setReports] = useState<{ id: number; dispatch_date: string; base_id: number; trigger: string; run_id: number | null; created_by: string | null; created_at: string; summary: { rcam: Kpis; outil: Kpis; gaps: number } | null }[]>([])
+  const loadReports = useCallback(async () => {
+    const { data } = await api.get('/aide-decision/shadow/reports', { params: { date_from: shift(today(), -60), date_to: shift(today(), 2) } })
+    setReports(data)
+  }, [])
+  useEffect(() => { if (tab === 'reports') loadReports().catch(() => setReports([])) }, [tab, loadReports])
+  const makeReport = async (rerun: boolean) => {
+    if (baseId === '') return
+    setBusy('report'); setMsg(rerun ? 'Nouveau calcul puis rapport (jusqu’à une minute)…' : 'Rapport en cours…')
+    try {
+      await api.post('/aide-decision/shadow/reports', { dispatch_date: day, base_id: baseId, rerun }, { timeout: 300000 })
+      setMsg(null)
+      await loadReports()
+    } catch (e) { setMsg(err(e)) } finally { setBusy(null) }
+  }
+
   /* ── Paramètres ── */
   const [params, setParams] = useState<Params | null>(null)
   const [defaults, setDefaults] = useState<Params>({})
@@ -310,7 +328,7 @@ export default function AideDecision() {
           </div>
         </div>
       </div>
-      <div className="flex gap-2">{tabBtn('shadow', 'Comparaison outil / RCAM')}{tabBtn('simulation', 'Simulation')}{tabBtn('params', 'Paramètres')}</div>
+      <div className="flex gap-2">{tabBtn('shadow', 'Comparaison outil / RCAM')}{tabBtn('reports', 'Rapports PDF')}{tabBtn('simulation', 'Simulation')}{tabBtn('params', 'Paramètres')}</div>
       {msg && <div className="text-sm" style={{ color: busy ? 'var(--text-secondary)' : 'var(--color-danger)' }}>{msg}</div>}
 
       {tab === 'shadow' && (
@@ -420,6 +438,42 @@ export default function AideDecision() {
                 </div>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'reports' && (
+        <div className="flex flex-col gap-3">
+          <div className="rounded-lg border p-3 text-xs flex items-center gap-3 flex-wrap" style={box}>
+            <span style={{ color: 'var(--text-secondary)' }}>
+              Chaque matin, un rapport est produit pour la veille et chaque base : indicateurs RCAM / outil, moyens, écarts avec cases à compléter par les RCAM, tournées des deux plans. Les calculs restent en mémoire : on peut relancer avec d’autres réglages.
+            </span>
+            {canUpdate && <>
+              <button disabled={baseId === '' || !!busy} onClick={() => makeReport(false)} className="px-3 py-1.5 rounded-lg text-sm font-semibold text-white disabled:opacity-50" style={{ backgroundColor: 'var(--color-primary)' }}>Rapport du {dmy(day)}</button>
+              <button disabled={baseId === '' || !!busy} onClick={() => makeReport(true)} className="px-3 py-1.5 rounded-lg border text-sm disabled:opacity-50" style={{ borderColor: 'var(--border-color)' }} title="Relance l’optimiseur avec les réglages actuels ; le calcul précédent est conservé">Recalculer avec les réglages actuels</button>
+            </>}
+          </div>
+          <div className="rounded-lg border overflow-auto" style={box}>
+            <table className="text-xs w-full border-separate" style={{ borderSpacing: 0 }}>
+              <thead><tr style={{ color: 'var(--text-muted)' }}>
+                {['Répartition', 'Base', 'Coût RCAM', 'Coût outil', 'Moyens RCAM / outil', 'Écarts', 'Produit', ''].map((h) => <th key={h} className="text-left px-2 py-1.5">{h}</th>)}
+              </tr></thead>
+              <tbody>
+                {reports.length === 0 && <tr><td colSpan={8} className="px-2 py-3" style={{ color: 'var(--text-muted)' }}>Aucun rapport pour l’instant.</td></tr>}
+                {reports.map((r) => (
+                  <tr key={r.id}>
+                    <td className="px-2 py-1">{dmy(r.dispatch_date)}</td>
+                    <td className="px-2 py-1">{baseMap.get(r.base_id)?.code ?? r.base_id}</td>
+                    <td className="px-2 py-1">{eur(r.summary?.rcam.cost_total)}</td>
+                    <td className="px-2 py-1">{eur(r.summary?.outil.cost_total)}</td>
+                    <td className="px-2 py-1">{r.summary ? `${r.summary.rcam.resources} / ${r.summary.outil.resources}` : '—'}</td>
+                    <td className="px-2 py-1">{r.summary?.gaps ?? '—'}</td>
+                    <td className="px-2 py-1" style={{ color: 'var(--text-muted)' }}>{r.trigger === 'AUTO' ? 'routine' : r.created_by} · calcul n°{r.run_id}</td>
+                    <td className="px-2 py-1"><a className="underline font-semibold" style={{ color: 'var(--color-primary)' }} href={`/api/aide-decision/shadow/reports/${r.id}/pdf`}>PDF</a></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
